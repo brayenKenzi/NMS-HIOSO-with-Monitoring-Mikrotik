@@ -20,8 +20,17 @@ const nmsOperations = (() => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(values),
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.message);
+    const text = await response.text();
+    let result = null;
+    if (text) {
+      try { result = JSON.parse(text); } catch { result = null; }
+    }
+    if (!response.ok) {
+      throw new Error(result?.message || ('Server mengembalikan HTTP ' + response.status + '. Coba lagi.'));
+    }
+    if (result === null) {
+      throw new Error('Respons server bukan JSON yang valid (HTTP ' + response.status + ').');
+    }
     return result;
   }
 

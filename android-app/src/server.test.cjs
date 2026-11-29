@@ -1606,6 +1606,7 @@ test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates
   const hiosoPosts = [];
   const hsgqSets = [];
   let hiosoCurrentName = 'LAMA-HIOSO';
+  let hiosoOfflineName = 'OFFLINE-OLD';
   const authHeader = 'Basic ' + Buffer.from('admin:admin').toString('base64');
 
   const hiosoServer = http.createServer(async (req, res) => {
@@ -1618,7 +1619,7 @@ test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`<script>var ponOnuTable = new Array(
   '0/1:1', '${hiosoCurrentName}', 'B4:E4:6B:6F:07:E7', 'Up',
-  '0/1:2', 'OFFLINE-OLD', 'B4:E4:6B:6F:07:E8', 'Down'
+  '0/1:2', '${hiosoOfflineName}', 'B4:E4:6B:6F:07:E8', 'Down'
 );</script>`);
       return;
     }
@@ -1632,12 +1633,12 @@ test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates
       const isSecond = id === '0/1:2';
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`<script>
-var onuinfo = new Array('${id}', '${isSecond ? 'OFFLINE-OLD' : hiosoCurrentName}', '${isSecond ? 'b4:e4:6b:6f:07:e8' : 'b4:e4:6b:6f:07:e7'}', '${isSecond ? 'Down' : 'Up'}');
+var onuinfo = new Array('${id}', '${isSecond ? hiosoOfflineName : hiosoCurrentName}', '${isSecond ? 'b4:e4:6b:6f:07:e8' : 'b4:e4:6b:6f:07:e7'}', '${isSecond ? 'Down' : 'Up'}');
 var onuno = '${id}';
 onuForm.onuId.value = onuno;
 </script>
 <form action="/goform/setOnu" method="post">
-<input name="onuName" value="${isSecond ? 'OFFLINE-OLD' : hiosoCurrentName}">
+<input name="onuName" value="${isSecond ? hiosoOfflineName : hiosoCurrentName}">
 <select name="onuOperation"><option value="nonOp">---</option><option value="rebootOp">Reboot</option></select>
 </form>`);
       return;
@@ -1647,6 +1648,12 @@ onuForm.onuId.value = onuno;
       for await (const c of req) body += c;
       hiosoPosts.push(body);
       const p = new URLSearchParams(body);
+      if (p.get('onuId') === '0/1:2') {
+        hiosoOfflineName = p.get('onuName');
+        res.writeHead(302, { 'Content-Type': 'text/html', Location: '/message.asp?msg=21' });
+        res.end('<html><body>Moved</body></html>');
+        return;
+      }
       hiosoCurrentName = p.get('onuName');
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<html><body>Configure Success!</body></html>');

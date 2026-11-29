@@ -594,7 +594,15 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
     attempted = true;
     const body = new URLSearchParams({ onuId: id, onuName: cleanName, onuOperation: 'nonOp' }).toString();
     const response = await oltRequest(origin, '/goform/setOnu', profile, body, detail);
-    if (response.status === 200 && /Configure\s+Success!/i.test(response.html)) {
+    let confirmed = response.status === 200 && /Configure\s+Success!/i.test(response.html);
+    if (!confirmed && response.status >= 200 && response.status < 400) {
+      const verify = await oltRequest(origin, detail, profile);
+      const vFields = verify.status === 200
+        ? /var\s+onuinfo\s*=\s*new Array\(\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'(Up|Down)'/.exec(verify.html)
+        : null;
+      confirmed = Boolean(vFields && vFields[1] === id && vFields[2] === cleanName && vFields[3].toUpperCase() === mac);
+    }
+    if (confirmed) {
       audit.renamed?.(device, mac, index, cleanName);
       return reply(200, 'Nama ONU ' + id + ' berhasil diubah menjadi "' + cleanName + '".', { name: cleanName });
     }
