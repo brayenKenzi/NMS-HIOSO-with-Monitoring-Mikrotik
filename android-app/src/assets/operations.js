@@ -291,6 +291,197 @@ const nmsOperations = (() => {
     renderView();
   });
 
+  const AUDIT_CLIENT_OPS = new Set(['reboot', 'delete', 'wifi', 'rename']);
+  const AUDIT_AUTH_OPS = new Set(['login', 'pin_login', 'tech_add', 'tech_password', 'tech_delete', 'pin_change']);
+  const AUDIT_OP_LABELS = {
+    reboot: 'Restart Modem',
+    delete: 'Hapus ONU',
+    wifi: 'Ubah Wi-Fi',
+    rename: 'Ubah Nama',
+    login: 'Login Panel',
+    pin_login: 'Login PIN',
+    tech_add: 'Buat Teknisi',
+    tech_password: 'Ganti Password',
+    tech_delete: 'Hapus Teknisi',
+    pin_change: 'Ubah PIN',
+    olt_update: 'Kelola OLT',
+    router_add: 'Tambah MikroTik',
+    router_remove: 'Hapus MikroTik',
+    config_import: 'Impor Konfigurasi',
+    snmp_restart: 'Restart SNMP',
+  };
+
+  function auditCategory(op) {
+    if (AUDIT_CLIENT_OPS.has(op)) return 'client';
+    if (AUDIT_AUTH_OPS.has(op)) return 'auth';
+    return 'system';
+  }
+
+  function renderAuditSection(container, records) {
+    const list = Array.isArray(records) ? records : [];
+    const todayKey = witaDateKey(Date.now());
+    const clientCount = list.filter(e => auditCategory(e.operation) === 'client').length;
+    const authCount = list.filter(e => auditCategory(e.operation) === 'auth').length;
+    const sysCount = list.filter(e => auditCategory(e.operation) === 'system').length;
+    const todayCount = list.filter(e => witaDateKey(e.at) === todayKey).length;
+    const issueCount = list.filter(e => e.outcome === 'rejected' || e.outcome === 'uncertain').length;
+
+    let activeCat = 'all';
+    const tabsWrap = element('div', null, 'alarm-tabs');
+    const tabDefs = [
+      ['all', 'Semua (' + list.length + ')'],
+      ['client', 'Tindakan Pelanggan (' + clientCount + ')'],
+      ['auth', 'Login & Akun (' + authCount + ')'],
+      ['system', 'Sistem & OLT (' + sysCount + ')'],
+    ];
+    const tabButtons = new Map();
+    for (const [key, label] of tabDefs) {
+      const btn = element('button', label, 'range-pill');
+      btn.type = 'button';
+      btn.onclick = () => { activeCat = key; renderAuditList(); };
+      tabButtons.set(key, btn);
+      tabsWrap.append(btn);
+    }
+
+    const kpiRow = element('div', null, 'alarm-kpis');
+    const makeKpi = (label, val, cls) => {
+      const box = element('div', null, 'alarm-kpi ' + cls);
+      box.append(element('span', label), element('strong', String(val)));
+      return box;
+    };
+    kpiRow.append(
+      makeKpi('Total (7 Hari)', list.length, 'is-blue'),
+      makeKpi('Aktivitas Hari Ini', todayCount, 'is-green'),
+      makeKpi('Tindakan Pelanggan', clientCount, 'is-amber'),
+      makeKpi('Ditolak / Belum Pasti', issueCount, 'is-red')
+    );
+
+    const filterRow = element('div', null, 'alarm-filters');
+    const searchInput = element('input');
+    Object.assign(searchInput, { type: 'search', placeholder: 'Cari klien, MAC, OLT, atau keterangan…' });
+    const actorSelect = element('select');
+    actorSelect.add(new Option('Semua Pengguna', ''));
+    const actors = [...new Set(list.map(e => e.username).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    for (const actor of actors) actorSelect.add(new Option(actor, actor));
+
+    const opSelect = element('select');
+    opSelect.add(new Option('Semua Aksi', ''));
+    const presentOps = [...new Set(list.map(e => e.operation).filter(Boolean))];
+    for (const op of presentOps) opSelect.add(new Option(AUDIT_OP_LABELS[op] || op, op));
+    filterRow.append(searchInput, actorSelect, opSelect);
+
+    const bodyBox = element('div');
+    const outcomeLabels = { sent: 'Berhasil', rejected: 'Ditolak', uncertain: 'Belum Pasti', request: 'Tercatat' };
+    const recoveryLabels = { waiting: 'Pemulihan belum teramati', down: 'Teramati offline', online: 'Kembali online' };
+
+    function renderAuditList() {
+      for (const [k, btn] of tabButtons) btn.setAttribute('aria-pressed', String(k === activeCat));
+      const q = searchInput.value.trim().toLowerCase();
+      const actor = actorSelect.value;
+      const opFilter = opSelect.value;
+
+      const filtered = list.filter(e => {
+        if (activeCat !== 'all' && auditCategory(e.operation) !== activeCat) return false;
+        if (actor && e.username !== actor) return false;
+        if (opFilter && e.operation !== opFilter) return false;
+        if (q) {
+          const hay = [
+            AUDIT_OP_LABELS[e.operation] || e.operation,
+            e.client_name,
+            e.inventory_name,
+            e.username,
+            e.host,
+            e.mac,
+          ].filter(Boolean).join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if (!filtered.length) {
+        bodyBox.replaceChildren(element('p', list.length ? 'Tidak ada aktivitas yang cocok dengan filter.' : 'Belum ada aktivitas tercatat.', 'genieacs-meta'));
+        return;
+      }
+
+      const groups = new Map();
+      for (const e of filtered) {
+        const dk = witaDateKey(e.at);
+        if (!groups.has(dk)) groups.set(dk, { label: witaDateLabel(e.at), items: [] });
+        groups.get(dk).items.push(e);
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const grp of groups.values()) {
+        const gHead = element('div', null, 'alarm-group-head');
+        gHead.append(element('span', grp.label), element('small', grp.items.length + ' aktivitas'));
+        const stack = element('div', null, 'alarm-list');
+
+        for (const e of grp.items) {
+          const cat = auditCategory(e.operation);
+          const isClient = cat === 'client';
+          const accent = e.outcome === 'rejected'
+            ? 'is-active'
+            : e.outcome === 'uncertain'
+              ? 'is-stale-down'
+              : isClient && e.outcome === 'sent'
+                ? 'is-resolved'
+                : '';
+          const card = element('article', null, 'alarm-card ' + accent);
+          const top = element('div', null, 'alarm-card-top');
+          const titleWrap = element('div', null, 'alarm-card-title');
+
+          const opCls = cat === 'client' ? 'b-onu' : cat === 'auth' ? 'b-purple' : 'b-olt';
+          titleWrap.append(element('span', AUDIT_OP_LABELS[e.operation] || 'Aktivitas', 'alarm-badge ' + opCls));
+
+          if (isClient || e.outcome !== 'sent') {
+            const outText = e.operation === 'delete' && e.outcome === 'sent'
+              ? 'Terhapus di OLT'
+              : (outcomeLabels[e.outcome] || e.outcome || 'Tercatat');
+            const outCls = e.outcome === 'rejected'
+              ? 'b-active'
+              : e.outcome === 'uncertain'
+                ? 'b-stale'
+                : 'b-resolved';
+            titleWrap.append(element('span', outText, 'alarm-badge ' + outCls));
+          }
+          titleWrap.append(element('span', 'Oleh ' + (e.username || 'system'), 'alarm-badge b-user'));
+
+          top.append(titleWrap, element('span', witaClock(e.at), 'alarm-card-time'));
+
+          const subject = !isClient
+            ? (e.client_name || AUDIT_OP_LABELS[e.operation] || 'Aktivitas sistem')
+            : (e.client_name
+                ? e.client_name
+                : e.inventory_name
+                  ? e.inventory_name + ' (nama saat ini)'
+                  : 'Pelanggan belum teridentifikasi');
+          const detail = element('p', subject, 'alarm-card-detail');
+          card.append(top, detail);
+
+          const metaParts = [];
+          if (e.host) metaParts.push('Target: ' + e.host);
+          if (e.mac) metaParts.push('MAC: ' + e.mac);
+          if (e.operation === 'reboot' && ['sent', 'uncertain'].includes(e.outcome) && e.recovery) {
+            metaParts.push(recoveryLabels[e.recovery] || e.recovery);
+          }
+          if (metaParts.length) {
+            card.append(element('p', metaParts.join(' · '), 'alarm-card-meta'));
+          }
+          stack.append(card);
+        }
+        frag.append(gHead, stack);
+      }
+      bodyBox.replaceChildren(frag);
+    }
+
+    searchInput.addEventListener('input', renderAuditList);
+    actorSelect.addEventListener('change', renderAuditList);
+    opSelect.addEventListener('change', renderAuditList);
+
+    container.replaceChildren(tabsWrap, kpiRow, filterRow, bodyBox);
+    renderAuditList();
+  }
+
   byId('admin-menu').addEventListener('click', async () => {
     const target = open('Admin');
     const form = element('form');
@@ -355,43 +546,7 @@ const nmsOperations = (() => {
         userList.append(li);
       }
       accounts.replaceChildren(users.length ? userList : element('p', 'Belum ada akun.'));
-      const outcome = { sent:'Perintah diterima', rejected:'Ditolak', uncertain:'Hasil belum pasti', request:'Permintaan tercatat' };
-      const recovery = { waiting:'Pemulihan belum teramati', down:'Teramati offline', online:'Kembali online' };
-      const opLabels = {
-        reboot: 'Restart Modem',
-        delete: 'Hapus ONU',
-        wifi: 'Ubah Wi-Fi',
-        rename: 'Ubah Nama',
-        login: 'Login Panel',
-        pin_login: 'Login PIN',
-        tech_add: 'Buat Teknisi',
-        tech_password: 'Ganti Password',
-        tech_delete: 'Hapus Teknisi',
-        pin_change: 'Ubah PIN',
-        olt_update: 'Kelola OLT',
-        router_add: 'Tambah MikroTik',
-        router_remove: 'Hapus MikroTik',
-        config_import: 'Impor Konfigurasi',
-        snmp_restart: 'Restart SNMP',
-      };
-      const opLabel = op => opLabels[op] || 'Aktivitas';
-      const isSystemOp = op => !['reboot', 'delete', 'wifi', 'rename'].includes(op);
-      audit.replaceChildren(items(records, e => {
-        const sys = isSystemOp(e.operation);
-        const subject = sys
-          ? (e.client_name || '')
-          : (e.client_name ? 'Klien: ' + e.client_name : e.inventory_name ? 'Klien: ' + e.inventory_name + ' (nama saat ini)' : 'Nama klien belum diketahui');
-        return [
-          time(e.at),
-          opLabel(e.operation),
-          subject,
-          'Oleh ' + e.username,
-          e.host || '',
-          e.mac || '',
-          sys ? '' : (e.operation === 'delete' && e.outcome === 'sent' ? 'Terhapus di OLT' : outcome[e.outcome]),
-          e.operation === 'reboot' && ['sent', 'uncertain'].includes(e.outcome) ? recovery[e.recovery] : '',
-        ].filter(Boolean).join(' · ');
-      }, 'Belum ada aktivitas tercatat.'));
+      renderAuditSection(audit, records);
     };
     form.addEventListener('submit', async event => {
       event.preventDefault();
@@ -1149,42 +1304,177 @@ const nmsOperations = (() => {
     }
   }
 
-  async function showOffline(initial = '7') {
+  function offlinePonLabel(index) {
+    const str = String(index ?? '');
+    if (/^\d+$/.test(str)) {
+      const p = (Number(str) >>> 8) & 0xFF;
+      return p >= 1 ? 'PON ' + p : null;
+    }
+    const m = /^\d+\.(\d+)\.\d+$/.exec(str);
+    return m ? 'PON ' + m[1] : null;
+  }
+
+  async function showOffline(initialDays = '7', initialOlt = 'all') {
     const target = open('ONU Lama Offline');
-    const label = element('label', 'Durasi offline teramati');
+    const subtitle = element('p', 'Durasi dihitung sejak NMS mengamati ONU offline secara berkelanjutan.', 'genieacs-meta');
+    const kpiRow = element('div', null, 'alarm-kpis');
+    const filterRow = element('div', null, 'alarm-filters');
+
+    const oltLabel = element('label', 'Filter OLT');
+    const oltSelect = element('select');
+    oltSelect.add(new Option('Semua OLT', 'all'));
+    oltLabel.append(oltSelect);
+
+    const durLabel = element('label', 'Durasi offline teramati');
     const threshold = element('select');
     for (const days of [7, 14, 30]) threshold.add(new Option('Minimal ' + days + ' hari', String(days)));
     threshold.add(new Option('Semua yang terpantau offline', '0'));
-    threshold.value = initial;
-    label.append(threshold);
+    threshold.value = initialDays;
+    durLabel.append(threshold);
+
+    const searchLabel = element('label', 'Cari pelanggan');
+    const searchInput = element('input');
+    Object.assign(searchInput, { type: 'search', placeholder: 'Nama, MAC, atau OLT…' });
+    searchLabel.append(searchInput);
+
+    filterRow.append(oltLabel, durLabel, searchLabel);
     const result = element('div');
-    target.replaceChildren(element('p', 'Durasi dihitung sejak NMS mengamati ONU offline secara berkelanjutan.'), label, result);
+    target.replaceChildren(subtitle, kpiRow, filterRow, result);
+
+    let selectedOlt = initialOlt;
+    let currentCandidates = [];
+    let currentExcluded = [];
+
+    function renderKpiCard(label, value, cls) {
+      const box = element('div', null, 'alarm-kpi ' + cls);
+      box.append(element('span', label), element('strong', String(value)));
+      return box;
+    }
+
+    function renderList() {
+      const now = Date.now();
+      const q = searchInput.value.trim().toLowerCase();
+      const scoped = currentCandidates.filter(row => {
+        if (selectedOlt !== 'all' && row.source.host !== selectedOlt) return false;
+        if (q && ![row.name, row.mac, row.source.name, row.source.host].filter(Boolean).join(' ').toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const days30 = scoped.filter(r => (now - r.observation.offline_since) >= 30 * 86400000).length;
+      const days7to29 = scoped.filter(r => {
+        const d = (now - r.observation.offline_since) / 86400000;
+        return d >= 7 && d < 30;
+      }).length;
+      const affectedOlts = new Set(scoped.map(r => r.source.host)).size;
+
+      kpiRow.replaceChildren(
+        renderKpiCard('Total Kandidat', scoped.length, 'is-blue'),
+        renderKpiCard('≥ 30 Hari', days30, 'is-red'),
+        renderKpiCard('7–29 Hari', days7to29, 'is-amber'),
+        renderKpiCard('OLT Terdampak', affectedOlts, 'is-green')
+      );
+
+      if (!scoped.length) {
+        const emptyMsg = currentCandidates.length
+          ? 'Tidak ada ONU yang cocok dengan filter OLT atau pencarian.'
+          : 'Belum ada ONU yang memenuhi durasi ini.';
+        result.replaceChildren(element('p', emptyMsg, 'genieacs-meta'));
+      } else {
+        const byOlt = new Map();
+        for (const row of scoped) {
+          const h = row.source.host;
+          if (!byOlt.has(h)) byOlt.set(h, { name: row.source.name, host: h, items: [] });
+          byOlt.get(h).items.push(row);
+        }
+        const sortedGroups = [...byOlt.values()].sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name));
+        const frag = document.createDocumentFragment();
+
+        for (const grp of sortedGroups) {
+          grp.items.sort((a, b) => (a.observation.offline_since ?? 0) - (b.observation.offline_since ?? 0));
+          const gHead = element('div', null, 'alarm-group-head');
+          gHead.append(
+            element('span', grp.name + ' · ' + grp.host),
+            element('small', grp.items.length + ' ONU offline')
+          );
+          const stack = element('div', null, 'alarm-list');
+
+          for (const row of grp.items) {
+            const elapsedMs = Math.max(0, now - row.observation.offline_since);
+            const hours = Math.floor(elapsedMs / 3600000);
+            const totalDays = Math.floor(hours / 24);
+            const durText = hours < 1 ? 'Kurang dari 1 jam' : totalDays + ' hari ' + (hours % 24) + ' jam';
+            const cardAccent = totalDays >= 30 ? 'is-active' : totalDays >= 7 ? 'is-stale-down' : '';
+            const badgeCls = totalDays >= 30 ? 'b-active' : totalDays >= 7 ? 'b-stale' : 'b-onu';
+
+            const card = element('article', null, 'alarm-card ' + cardAccent);
+            const top = element('div', null, 'alarm-card-top');
+            const titleWrap = element('div', null, 'alarm-card-title');
+            titleWrap.append(element('span', durText, 'alarm-badge ' + badgeCls));
+            const ponLabel = offlinePonLabel(row.index);
+            if (ponLabel) titleWrap.append(element('span', ponLabel, 'alarm-badge b-olt'));
+            if (row.duplicate) titleWrap.append(element('span', 'MAC Ganda', 'alarm-badge b-mass'));
+            titleWrap.append(element('strong', row.name || row.mac));
+            top.append(titleWrap);
+
+            const detail = element('p', row.mac + ' · ' + row.source.name, 'alarm-card-detail');
+            const meta = element('p', 'Terakhir online: ' + shownTime(row.observation.last_online) +
+              ' · Offline sejak: ' + shownTime(row.observation.offline_since), 'alarm-card-meta');
+
+            const actRow = element('div', null, 'alarm-card-actions');
+            const detailsBtn = element('button', 'Detail Pelanggan', 'restart-button');
+            detailsBtn.type = 'button';
+            detailsBtn.onclick = () => void showHistory(row, () => void showOffline(threshold.value, selectedOlt));
+            actRow.append(detailsBtn);
+            deleteButton(actRow, row);
+
+            card.append(top, detail, meta, actRow);
+            stack.append(card);
+          }
+          frag.append(gHead, stack);
+        }
+        result.replaceChildren(frag);
+      }
+
+      if (currentExcluded.length) {
+        result.append(element('p', 'Menunggu data terbaru dari ' + currentExcluded.join(', ') + '.', 'genieacs-meta'));
+      }
+    }
+
     async function update() {
       const days = threshold.value;
       result.replaceChildren(element('p', 'Memuat kandidat…'));
       try {
         const { candidates, excluded } = await api('/api/admin/offline-onus?days=' + days);
         if (threshold.value !== days) return;
-        const list = element('ul', null, 'ops-items');
-        for (const row of candidates) {
-          const item = element('li');
-          const hours = Math.max(0, Math.floor((Date.now() - row.observation.offline_since) / 3600000));
-          const duration = hours < 1 ? 'Kurang dari 1 jam' : Math.floor(hours / 24) + ' hari ' + hours % 24 + ' jam';
-          item.append(element('strong', (row.name || row.mac) + (row.duplicate ? ' · MAC ganda' : '')),
-            element('p', row.source.name + ' · ' + row.mac + ' · ' + duration),
-            element('p', 'Terakhir online: ' + shownTime(row.observation.last_online)));
-          const details = element('button', 'Detail Pelanggan', 'restart-button');
-          details.type = 'button';
-          details.onclick = () => void showHistory(row, () => void showOffline(days));
-          item.append(details);
-          list.append(item);
+        currentCandidates = Array.isArray(candidates) ? candidates : [];
+        currentExcluded = Array.isArray(excluded) ? excluded : [];
+
+        const oltCounts = new Map();
+        for (const r of currentCandidates) {
+          const prev = oltCounts.get(r.source.host) || { name: r.source.name, host: r.source.host, count: 0 };
+          prev.count += 1;
+          oltCounts.set(r.source.host, prev);
         }
-        result.replaceChildren(element('p', candidates.length + ' kandidat'),
-          candidates.length ? list : element('p', 'Belum ada ONU yang memenuhi durasi ini.'));
-        if (excluded.length) result.append(element('p', 'Menunggu data terbaru dari ' + excluded.join(', ') + '.'));
-      } catch (error) { result.replaceChildren(element('p', error.message)); }
+        const opts = [new Option('Semua OLT (' + currentCandidates.length + ')', 'all')];
+        for (const info of [...oltCounts.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))) {
+          opts.push(new Option(info.name + ' (' + info.count + ')', info.host));
+        }
+        oltSelect.replaceChildren(...opts);
+        if (![...oltCounts.keys()].includes(selectedOlt)) selectedOlt = 'all';
+        oltSelect.value = selectedOlt;
+
+        renderList();
+      } catch (error) {
+        result.replaceChildren(element('p', error.message));
+      }
     }
+
+    oltSelect.addEventListener('change', () => {
+      selectedOlt = oltSelect.value;
+      renderList();
+    });
     threshold.addEventListener('change', update);
+    searchInput.addEventListener('input', renderList);
     await update();
   }
   byId('offline-menu').addEventListener('click', () => void showOffline());
