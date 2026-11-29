@@ -849,6 +849,7 @@ function createNmsServer(dataDir, options = {}) {
             store.beginAudit(user.username, host, mac, operation, label || findClientName(host, mac, index), index),
           finish: store.finishAudit,
           renamed: (device, mac, index, newName) => {
+            if (device.metaNames) device.metaNames.set(index, newName);
             for (const row of device.rows) {
               if (row.index === index && row.mac === mac) row.name = newName;
             }

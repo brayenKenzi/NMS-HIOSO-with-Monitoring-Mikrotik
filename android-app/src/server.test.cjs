@@ -1761,6 +1761,7 @@ onuForm.onuId.value = onuno;
     assert.equal(r1.status, 200);
     assert.equal((await r1.json()).name, 'PAK BUDI');
     assert.equal(hiosoDev.rows[0].name, 'PAK BUDI');
+    assert.equal(hiosoDev.metaNames.get('1.1.1'), 'PAK BUDI');
     const p1 = new URLSearchParams(hiosoPosts[0]);
     assert.equal(p1.get('onuId'), '0/1:1');
     assert.equal(p1.get('onuName'), 'PAK BUDI');
@@ -1774,6 +1775,7 @@ onuForm.onuId.value = onuno;
     });
     assert.equal(r2.status, 200);
     assert.equal(hiosoDev.rows[1].name, 'IBU SITI');
+    assert.equal(hiosoDev.metaNames.get('1.1.2'), 'IBU SITI');
 
     // 5. Rename HSGQ ONU (tests flags:8 + whitespace -> underscore)
     // Call renameRequest directly with HSGQ device bound to 127.0.0.1 webPort
