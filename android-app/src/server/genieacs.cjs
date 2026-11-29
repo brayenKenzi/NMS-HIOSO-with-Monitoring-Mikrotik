@@ -59,24 +59,50 @@ const SUMMON_COOLDOWN_MS = 15000;
 const summonCooldown = new Map();
 
 function detectWifiPaths(doc) {
+  const devId = doc?._deviceId || {};
+  const mfg = String(devId._Manufacturer || '').toUpperCase();
+  const pc = String(devId._ProductClass || '').toUpperCase();
   const wlan1 = doc?.InternetGatewayDevice?.LANDevice?.['1']?.WLANConfiguration?.['1'];
   const prefix = 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1';
+  const isPskModel =
+    mfg.includes('HWTC') ||
+    mfg.includes('HUAWEI') ||
+    pc.includes('ZL-2113') ||
+    (!wlan1?.KeyPassphrase && Boolean(wlan1?.PreSharedKey));
+
   let passwordPath = prefix + '.KeyPassphrase';
+  let passwordPaths = [passwordPath];
   if (wlan1?.PreSharedKey?.['1']?.KeyPassphrase) {
     passwordPath = prefix + '.PreSharedKey.1.KeyPassphrase';
-  } else if (wlan1?.PreSharedKey?.['1']?.PreSharedKey) {
-    passwordPath = prefix + '.PreSharedKey.1.PreSharedKey';
+    passwordPaths = [passwordPath];
+    if (!isPskModel && wlan1?.KeyPassphrase && wlan1.KeyPassphrase._writable !== false) {
+      passwordPaths.push(prefix + '.KeyPassphrase');
+    }
+  } else if (isPskModel) {
+    passwordPath = prefix + '.PreSharedKey.1.KeyPassphrase';
+    passwordPaths = [passwordPath];
   } else if (wlan1?.KeyPassphrase) {
     passwordPath = prefix + '.KeyPassphrase';
+    passwordPaths = [passwordPath];
+  } else if (wlan1?.PreSharedKey?.['1']?.PreSharedKey) {
+    passwordPath = prefix + '.PreSharedKey.1.PreSharedKey';
+    passwordPaths = [passwordPath];
   }
+
+  const hasExplicitPasswordNode = isPskModel
+    ? Boolean(wlan1?.PreSharedKey?.['1']?.KeyPassphrase)
+    : Boolean(
+        wlan1?.PreSharedKey?.['1']?.KeyPassphrase ||
+        wlan1?.KeyPassphrase ||
+        wlan1?.PreSharedKey?.['1']?.PreSharedKey
+      );
+
   return {
     ssidPath: prefix + '.SSID',
     passwordPath,
-    hasExplicitPasswordNode: Boolean(
-      wlan1?.PreSharedKey?.['1']?.KeyPassphrase ||
-      wlan1?.PreSharedKey?.['1']?.PreSharedKey ||
-      wlan1?.KeyPassphrase
-    ),
+    passwordPaths,
+    isPskModel,
+    hasExplicitPasswordNode,
   };
 }
 
@@ -285,8 +311,6 @@ async function summonDevice(deviceId, { force = false, baseUrl: overrideUrl } = 
         parameterNames: [
           'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
           'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.TotalAssociations',
-          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.AssociatedDevice.*.AssociatedDeviceMACAddress',
-          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.AssociatedDevice.*.AssociatedDeviceIPAddress',
           'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.Active',
           'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.HostName',
           'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.IPAddress',
@@ -360,16 +384,19 @@ async function updateWifi(deviceId, { ssid, password, baseUrl: overrideUrl } = {
 
   let paths = detectWifiPaths(doc);
   if (hasPassword && !paths.hasExplicitPasswordNode) {
+    const probeNames = paths.isPskModel
+      ? [paths.passwordPath]
+      : [
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase',
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase',
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey',
+        ];
     try {
       await nbiRequest(baseUrl, `/devices/${encodeURIComponent(deviceId)}/tasks?timeout=6000&connection_request`, {
         method: 'POST',
         body: {
           name: 'getParameterValues',
-          parameterNames: [
-            'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase',
-            'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase',
-            'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey',
-          ],
+          parameterNames: probeNames,
         },
         timeoutMs: 7500,
       });
@@ -383,7 +410,11 @@ async function updateWifi(deviceId, { ssid, password, baseUrl: overrideUrl } = {
 
   const parameterValues = [];
   if (cleanSsid) parameterValues.push([paths.ssidPath, cleanSsid, 'xsd:string']);
-  if (hasPassword) parameterValues.push([paths.passwordPath, password, 'xsd:string']);
+  if (hasPassword) {
+    for (const p of (paths.passwordPaths || [paths.passwordPath])) {
+      parameterValues.push([p, password, 'xsd:string']);
+    }
+  }
 
   const res = await nbiRequest(baseUrl, `/devices/${encodeURIComponent(deviceId)}/tasks?timeout=10000&connection_request`, {
     method: 'POST',

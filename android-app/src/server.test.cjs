@@ -1466,3 +1466,101 @@ test('parseHiosoWebOverflow and fetchHiosoWebOverflow capture ONU IDs > 64 missi
     mockWeb.close();
   }
 });
+
+test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HWTC ZL-2113X without touching KeyPassphrase', async () => {
+  const nbiCalls = [];
+  let expandedPsk = false;
+  let savedPsk = null;
+
+  const mockGenie = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    nbiCalls.push({ method: req.method, path: u.pathname, query: u.search, body });
+
+    const wlan1 = expandedPsk
+      ? {
+          SSID: { _value: 'RUMAH-ZL' },
+          PreSharedKey: {
+            _object: true,
+            1: { KeyPassphrase: { _value: savedPsk || 'passlama88', _writable: true } },
+          },
+        }
+      : {
+          SSID: { _value: 'RUMAH-ZL' },
+          PreSharedKey: { _object: true, _writable: false },
+        };
+
+    const devDoc = {
+      _id: 'HWTC-ZL%2D2113X-HWTCA905C310',
+      _deviceId: { _Manufacturer: 'HWTC', _OUI: 'HWTC', _ProductClass: 'ZL-2113X', _SerialNumber: 'HWTCA905C310' },
+      _lastInform: '2026-11-29T01:00:00.000Z',
+      InternetGatewayDevice: {
+        LANDevice: {
+          1: {
+            WLANConfiguration: { 1: wlan1 },
+          },
+        },
+      },
+    };
+
+    if (req.method === 'GET' && u.pathname === '/devices') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([devDoc]));
+      return;
+    }
+
+    if (req.method === 'POST' && u.pathname.endsWith('/tasks')) {
+      if (body?.name === 'getParameterValues') {
+        assert.deepEqual(body.parameterNames, [
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase',
+        ]);
+        expandedPsk = true;
+      } else if (body?.name === 'setParameterValues') {
+        for (const [p, v] of body.parameterValues || []) {
+          if (p === 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase') {
+            savedPsk = v;
+          }
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ _id: 'task-zl', ...body }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => mockGenie.listen(0, '127.0.0.1', r));
+  const genieUrl = 'http://127.0.0.1:' + mockGenie.address().port;
+
+  try {
+    const result = await genieacs.updateWifi('HWTC-ZL%2D2113X-HWTCA905C310', {
+      ssid: 'RUMAH-ZL-BARU',
+      password: 'sandibaru2026',
+      baseUrl: genieUrl,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.passwordPath, 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase');
+    assert.equal(savedPsk, 'sandibaru2026');
+
+    const gpvCalls = nbiCalls.filter(c => c.body?.name === 'getParameterValues');
+    assert.equal(gpvCalls.length, 1);
+    assert.equal(
+      gpvCalls[0].body.parameterNames.includes('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase'),
+      false
+    );
+
+    const spvCall = nbiCalls.find(c => c.body?.name === 'setParameterValues');
+    assert.ok(spvCall);
+    assert.deepEqual(spvCall.body.parameterValues, [
+      ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', 'RUMAH-ZL-BARU', 'xsd:string'],
+      ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase', 'sandibaru2026', 'xsd:string'],
+    ]);
+  } finally {
+    mockGenie.closeAllConnections?.();
+    mockGenie.close();
+  }
+});
