@@ -1903,3 +1903,61 @@ test('alarmsByDay separates today WITA alarms from past-day logs and /api/alarms
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('pppoeView 3-tier matcher resolves 11-char MAC prefixes without ambiguity and blocks offline ONU session hijacking across shared-router OLTs', () => {
+  const rowCacanGia = { index: '1.2.1', name: 'CACAN GIA', mac: '90:88:A9:05:B6:08', status: 'Online' };
+  const rowPialiOffline = { index: '1.2.2', name: 'PIALI', mac: '90:88:A9:05:B6:28', status: 'Offline' };
+  const rowIndah = { index: '1.2.3', name: 'INDAH', mac: '90:88:A9:05:C3:38', status: 'Online' };
+  const rowRendi = { index: '1.2.4', name: 'RENDI', mac: '90:88:A9:05:C3:40', status: 'Online' };
+  const rowCaca = { index: '1.2.5', name: 'CACA', mac: '90:88:A9:05:C3:10', status: 'Online' };
+  const rowAfra = { index: '1.3.1', name: 'AFRA MOLINOW', mac: 'F8:6C:E1:8F:54:12', status: 'Online' };
+
+  const sharedHosts = ['192.168.0.98', '192.168.0.99'];
+  const devices = [
+    { host: '192.168.0.98', updated: '2026-11-29T06:00:00.000Z', pollFailed: false, rows: [rowCacanGia] },
+    {
+      host: '192.168.0.99',
+      updated: '2026-11-29T06:00:00.000Z',
+      pollFailed: false,
+      rows: [rowPialiOffline, rowIndah, rowRendi, rowCaca, rowAfra],
+    },
+  ];
+
+  const view = pppoeView(devices, {
+    configured: true,
+    available: true,
+    active: [
+      { mac: '9088A905B60B', username: 'CACAN', address: '10.200.205.157', uptime: '2d', routerId: 'r1', routerName: 'CCR MONGKONAI', oltHosts: sharedHosts },
+      { mac: '9088A905C33A', username: 'DINDA', address: '10.200.203.67', uptime: '1d', routerId: 'r1', routerName: 'CCR MONGKONAI', oltHosts: sharedHosts },
+      { mac: '9088A905C341', username: 'RENDI', address: '10.200.203.68', uptime: '1d', routerId: 'r1', routerName: 'CCR MONGKONAI', oltHosts: sharedHosts },
+      { mac: '9088A905C313', username: 'CACA', address: '10.200.203.60', uptime: '1d', routerId: 'r1', routerName: 'CCR MONGKONAI', oltHosts: sharedHosts },
+      { mac: 'F86CE18F54FB', username: 'AFRA-MOLINOW', address: '10.200.203.99', uptime: '3h', routerId: 'r1', routerName: 'CCR MONGKONAI', oltHosts: sharedHosts },
+    ],
+  });
+
+  // 1. Online CACAN GIA gets CACAN; Offline PIALI never steals CACAN across OLTs
+  const mCacan = view.match(rowCacanGia, '192.168.0.98');
+  assert.equal(mCacan.state, 'prefix');
+  assert.equal(mCacan.username, 'CACAN');
+
+  const mPiali = view.match(rowPialiOffline, '192.168.0.99');
+  assert.equal(mPiali.state, 'unmatched');
+
+  // 2. Shared 10-char prefix (90:88:A9:05:C3) resolves all three cleanly via 11-char prefix Tier 2
+  const mIndah = view.match(rowIndah, '192.168.0.99');
+  assert.equal(mIndah.state, 'prefix');
+  assert.equal(mIndah.username, 'DINDA');
+
+  const mRendi = view.match(rowRendi, '192.168.0.99');
+  assert.equal(mRendi.state, 'prefix');
+  assert.equal(mRendi.username, 'RENDI');
+
+  const mCaca = view.match(rowCaca, '192.168.0.99');
+  assert.equal(mCaca.state, 'prefix');
+  assert.equal(mCaca.username, 'CACA');
+
+  // 3. Larger last-byte offset on GGCL still resolves via Tier 3
+  const mAfra = view.match(rowAfra, '192.168.0.99');
+  assert.equal(mAfra.state, 'prefix');
+  assert.equal(mAfra.username, 'AFRA-MOLINOW');
+});

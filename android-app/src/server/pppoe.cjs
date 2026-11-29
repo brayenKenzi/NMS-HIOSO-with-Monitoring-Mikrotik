@@ -334,55 +334,83 @@ function disambiguateByName(rowName, sessions) {
 }
 
 function buildMatcher(inventory, sessions) {
+  const activeInventory = inventory.filter(r => r.status !== 'Offline' && macKey(r.mac));
   const exactSessions = group(sessions, s => s.mac);
-  const onlineExactMacs = new Set(
-    inventory.filter(r => r.status === 'Online').map(r => macKey(r.mac)).filter(Boolean)
-  );
-  const exactMatchedMacs = new Set();
-  for (const row of inventory) {
+  const exactClaimedMacs = new Set();
+  for (const row of activeInventory) {
     const full = macKey(row.mac);
-    if (full && exactSessions.has(full)) exactMatchedMacs.add(full);
+    if (full && exactSessions.has(full)) exactClaimedMacs.add(full);
   }
 
-  const residualSessions = sessions.filter(s => s.mac && !exactMatchedMacs.has(s.mac));
-  const residualSessionPrefixes = group(residualSessions, s => s.mac.slice(0, 10));
-  const residualInventory = inventory.filter(r => {
-    const full = macKey(r.mac);
-    return full && !exactMatchedMacs.has(full);
-  });
-  const residualInvAllPrefixes = group(residualInventory, r => macKey(r.mac).slice(0, 10));
-  const residualInvOnlinePrefixes = group(
-    residualInventory.filter(r => r.status === 'Online'),
-    r => macKey(r.mac).slice(0, 10)
-  );
+  // Tier 2: 11-char MAC prefix (only the final hex digit differs, e.g. PON MAC :38 vs PPPoE WAN MAC :3A)
+  const rem1Sessions = sessions.filter(s => s.mac && !exactClaimedMacs.has(s.mac));
+  const rem1Inv = activeInventory.filter(r => !exactClaimedMacs.has(macKey(r.mac)));
+  const p11Sessions = group(rem1Sessions, s => s.mac.slice(0, 11));
+  const p11Inv = group(rem1Inv, r => macKey(r.mac).slice(0, 11));
+  const p11ClaimedSessionMacs = new Set();
+  const p11ClaimedInvMacs = new Set();
+  const p11DirectMatch = new Map();
+  const p11NamedMatch = new Map();
+
+  for (const [p11, cands] of p11Sessions) {
+    const peers = p11Inv.get(p11) ?? [];
+    if (cands.length === 1 && peers.length === 1) {
+      p11ClaimedSessionMacs.add(cands[0].mac);
+      p11ClaimedInvMacs.add(macKey(peers[0].mac));
+      p11DirectMatch.set(macKey(peers[0].mac), cands[0]);
+      continue;
+    }
+    if (peers.length >= 1) {
+      for (const peer of peers) {
+        const byName = disambiguateByName(peer.name, cands);
+        if (byName && !p11ClaimedSessionMacs.has(byName.mac)) {
+          p11ClaimedSessionMacs.add(byName.mac);
+          p11ClaimedInvMacs.add(macKey(peer.mac));
+          p11NamedMatch.set((peer.name || '') + '\0' + macKey(peer.mac), byName);
+        }
+      }
+    }
+  }
+
+  // Tier 3: Residual 10-char MAC prefix (same OUI+device block, larger last-byte offset e.g. GGCL :12 vs :FB)
+  const rem2Sessions = rem1Sessions.filter(s => !p11ClaimedSessionMacs.has(s.mac));
+  const rem2Inv = rem1Inv.filter(r => !p11ClaimedInvMacs.has(macKey(r.mac)));
+  const p10Sessions = group(rem2Sessions, s => s.mac.slice(0, 10));
+  const p10Inv = group(rem2Inv, r => macKey(r.mac).slice(0, 10));
 
   return function matchRow(row) {
     const full = macKey(row.mac);
-    if (!full) return { state: 'unmatched' };
+    if (!full || row.status === 'Offline') return { state: 'unmatched' };
 
     const exact = exactSessions.get(full);
     if (exact?.length) {
-      if (row.status === 'Offline' && onlineExactMacs.has(full)) {
-        return { state: 'unmatched' };
-      }
-      if (exact.length === 1) {
-        return { ...exact[0], state: 'exact' };
-      }
+      if (exact.length === 1) return { ...exact[0], state: 'exact' };
       const byName = disambiguateByName(row.name, exact);
       return byName ? { ...byName, state: 'exact' } : { state: 'ambiguous' };
     }
 
-    const prefix = full.slice(0, 10);
-    const cand = residualSessionPrefixes.get(prefix);
+    const direct11 = p11DirectMatch.get(full);
+    if (direct11) return { ...direct11, state: 'prefix' };
+    const named11 = p11NamedMatch.get((row.name || '') + '\0' + full);
+    if (named11) return { ...named11, state: 'prefix' };
+
+    const p11 = full.slice(0, 11);
+    const p11Cands = (p11Sessions.get(p11) ?? []).filter(s => !p11ClaimedSessionMacs.has(s.mac));
+    if (p11Cands.length) {
+      const p11Peers = (p11Inv.get(p11) ?? []).filter(r => !p11ClaimedInvMacs.has(macKey(r.mac)));
+      if (p11Cands.length === 1 && p11Peers.length <= 1) {
+        return { ...p11Cands[0], state: 'prefix' };
+      }
+      const byName = disambiguateByName(row.name, p11Cands);
+      return byName ? { ...byName, state: 'prefix' } : { state: 'ambiguous' };
+    }
+
+    const p10 = full.slice(0, 10);
+    const cand = p10Sessions.get(p10);
     if (!cand?.length) return { state: 'unmatched' };
 
-    const onlinePeers = residualInvOnlinePrefixes.get(prefix) ?? [];
-    const allPeers = residualInvAllPrefixes.get(prefix) ?? [];
-    if (row.status === 'Offline' && onlinePeers.length > 0) {
-      return { state: 'unmatched' };
-    }
-    const peerCount = onlinePeers.length > 0 ? onlinePeers.length : allPeers.length;
-    if (cand.length === 1 && peerCount <= 1) {
+    const peers = p10Inv.get(p10) ?? [];
+    if (cand.length === 1 && peers.length <= 1) {
       return { ...cand[0], state: 'prefix' };
     }
 
@@ -418,8 +446,14 @@ function pppoeView(devices, override = null) {
     const scopedSessions = !isAvailable ? [] : activeList.filter(s =>
       !Array.isArray(s.oltHosts) || !s.oltHosts.length || !deviceHost || s.oltHosts.includes(deviceHost)
     );
-    const scopedInventory = deviceHost && activeList.some(s => Array.isArray(s.oltHosts) && s.oltHosts.includes(deviceHost))
-      ? devices.filter(d => d.host === deviceHost).flatMap(d => d.rows)
+    const sharedHosts = new Set();
+    for (const s of scopedSessions) {
+      if (Array.isArray(s.oltHosts)) {
+        for (const h of s.oltHosts) sharedHosts.add(h);
+      }
+    }
+    const scopedInventory = sharedHosts.size > 0
+      ? devices.filter(d => sharedHosts.has(d.host)).flatMap(d => d.rows)
       : devices.flatMap(d => d.rows);
     const matcher = buildMatcher(scopedInventory, scopedSessions);
     matchersByHost.set(key, matcher);

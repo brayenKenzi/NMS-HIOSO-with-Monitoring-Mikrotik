@@ -220,19 +220,20 @@ function scoreDeviceMatch(doc, targetUser, targetMac) {
     const vp = doc?.VirtualParameters || {};
     for (const k of ['pppoeUsername', 'pppoeUsername2', 'pppUsername']) {
       const v = String(readVal(vp[k]) || '').trim().toLowerCase();
-      if (v && v === targetUser) score = Math.max(score, 3);
+      if (v && v === targetUser) score = Math.max(score, 4);
     }
-    if (score < 3) {
+    if (score < 4) {
       walkLeaves(doc?.InternetGatewayDevice?.WANDevice, '', (path, val) => {
         if (/\.Username$/i.test(path) && String(val || '').trim().toLowerCase() === targetUser) {
-          score = Math.max(score, 3);
+          score = Math.max(score, 4);
         }
       });
     }
   }
 
-  if (targetMac && score < 3) {
-    const targetPrefix = targetMac.slice(0, 10);
+  if (targetMac && score < 4) {
+    const targetPrefix11 = targetMac.slice(0, 11);
+    const targetPrefix10 = targetMac.slice(0, 10);
     const candidates = [];
     const vp = doc?.VirtualParameters || {};
     for (const k of ['MacAddress', 'PonMac', 'pppoeMac']) {
@@ -245,8 +246,9 @@ function scoreDeviceMatch(doc, targetUser, targetMac) {
         if (m) candidates.push(m);
       }
     });
-    if (candidates.includes(targetMac)) score = Math.max(score, 2);
-    else if (candidates.some(m => m.slice(0, 10) === targetPrefix)) score = Math.max(score, 1);
+    if (candidates.includes(targetMac)) score = Math.max(score, 3);
+    else if (candidates.some(m => m.slice(0, 11) === targetPrefix11)) score = Math.max(score, 2);
+    else if (candidates.some(m => m.slice(0, 10) === targetPrefix10)) score = Math.max(score, 1);
   }
 
   return score;
@@ -283,8 +285,8 @@ async function findDevice({ pppoeUsername, mac, baseUrl: overrideUrl } = {}) {
 
   scored.sort((a, b) => (b.score - a.score) || (b.informAt - a.informAt));
   const best = scored[0];
-  // Avoid ambiguous 10-char MAC prefix matches across multiple devices
-  if (best.score === 1 && scored.filter(x => x.score === 1).length > 1) {
+  // Avoid ambiguous prefix matches across multiple devices
+  if (best.score <= 2 && scored.filter(x => x.score === best.score).length > 1) {
     return null;
   }
   return best.doc;
