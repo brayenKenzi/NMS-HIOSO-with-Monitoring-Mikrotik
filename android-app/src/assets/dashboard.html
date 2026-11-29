@@ -171,8 +171,11 @@ tbody tr:hover{background:#f5f8ff}
 .genieacs-clients li{padding:3px 0}
 .genieacs-wifi-form{display:grid;gap:8px;margin-top:8px}
 .genieacs-wifi-row{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end}
-.history-button{display:block;margin-top:4px;padding:3px 7px;min-height:32px}
-@media(max-width:760px){.history-button{min-height:44px}}
+.client-row-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:5px}
+.history-button,.rename-button{display:inline-flex;align-items:center;margin-top:0;padding:3px 8px;min-height:32px}
+.rename-button{border-color:#c6d4ea;background:#f4f8ff;color:#1b4596}
+.rename-button:hover{background:#e7f0ff;border-color:#93b4f5}
+@media(max-width:760px){.history-button,.rename-button{min-height:44px}}
 @media(max-width:1100px){
   .shell{grid-template-columns:minmax(0,1fr)}
   .sidebar{position:static;min-height:0;border-right:0;border-bottom:1px solid var(--line);padding:14px clamp(15px,2.6vw,42px)}
@@ -750,7 +753,11 @@ function render() {
     ]);
     setRestartAction(tr.cells[headings.length - 1].children[1], row);
     nmsOperations.deleteButton(tr.cells[headings.length - 1], row);
-    nmsOperations.historyButton(tr.cells[0], row);
+    nmsOperations.historyButton(tr.cells[0], row, (newName) => {
+      row.name = newName;
+      render();
+      void load();
+    });
     if (rows.children[position] !== tr) rows.insertBefore(tr, rows.children[position] ?? null);
   });
   for (const row of currentRows.values()) row.remove();

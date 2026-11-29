@@ -169,6 +169,7 @@ const nmsOperations = (() => {
         reboot: 'Restart Modem',
         delete: 'Hapus ONU',
         wifi: 'Ubah Wi-Fi',
+        rename: 'Ubah Nama',
         login: 'Login Panel',
         pin_login: 'Login PIN',
         tech_add: 'Buat Teknisi',
@@ -182,7 +183,7 @@ const nmsOperations = (() => {
         snmp_restart: 'Restart SNMP',
       };
       const opLabel = op => opLabels[op] || 'Aktivitas';
-      const isSystemOp = op => !['reboot', 'delete', 'wifi'].includes(op);
+      const isSystemOp = op => !['reboot', 'delete', 'wifi', 'rename'].includes(op);
       audit.replaceChildren(items(records, e => {
         const sys = isSystemOp(e.operation);
         const subject = sys
@@ -812,7 +813,10 @@ const nmsOperations = (() => {
         const outcomes = { sent:'Perintah diterima', rejected:'Ditolak', uncertain:'Hasil belum pasti', request:'Permintaan tercatat' };
         const timeline = [...changes, ...(activity ?? []).map(event => ({
           at: event.at,
-          text: (event.operation === 'delete' ? 'Hapus ONU' : event.operation === 'wifi' ? 'Ubah Wi-Fi' : 'Restart Modem') + ' · ' + event.username +
+          text: (event.operation === 'delete' ? 'Hapus ONU'
+            : event.operation === 'wifi' ? 'Ubah Wi-Fi'
+            : event.operation === 'rename' ? 'Ubah Nama'
+            : 'Restart Modem') + ' · ' + event.username +
             ' · ' + (outcomes[event.outcome] ?? event.outcome) + (event.recovery === 'online' ? ' · Kembali online' : ''),
         }))].sort((a, b) => b.at - a.at).slice(0, 30);
 
@@ -858,15 +862,99 @@ const nmsOperations = (() => {
     await update();
   }
 
-  function historyButton(cell, row) {
-    let button = cell.querySelector('.history-button');
-    if (!row.mac) { button?.remove(); return; }
-    if (!button) {
-      button = element('button', 'Detail Pelanggan', 'restart-button history-button');
-      button.type = 'button';
-      cell.append(button);
+  function openRenameDialog(row, onRenamed) {
+    const target = open('Ubah Nama Pelanggan');
+    const ponText = row.index ? ' · Index ' + row.index : '';
+    const info = element('p', (row.name || 'Tanpa Nama') + ' · ' + row.mac + ' · ' + row.source.name + ponText);
+    const form = element('form');
+    const label = element('label', 'Nama Baru di OLT (maks. 30 karakter)');
+    const input = element('input');
+    Object.assign(input, {
+      type: 'text',
+      name: 'name',
+      required: true,
+      maxLength: 30,
+      value: row.name || '',
+      placeholder: 'Masukkan nama pelanggan baru',
+      autocomplete: 'off',
+      spellcheck: false,
+    });
+    label.append(input);
+    const hint = element('p', 'Perubahan langsung disimpan ke OLT dan diperbarui di dashboard.', 'genieacs-meta');
+    const actionsRow = element('div', null, 'client-actions');
+    const submit = element('button', 'Simpan Nama', 'restart-button');
+    submit.type = 'submit';
+    const cancelBtn = element('button', 'Batal', 'restart-button');
+    cancelBtn.type = 'button';
+    cancelBtn.onclick = () => { if (dialog.open) dialog.close(); };
+    actionsRow.append(submit, cancelBtn);
+    const status = element('p');
+    status.setAttribute('role', 'status');
+    form.append(label, hint, actionsRow, status);
+    target.replaceChildren(info, form);
+    setTimeout(() => { input.focus(); input.select(); }, 20);
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const nextName = input.value.trim();
+      if (!nextName || nextName.length > 30) {
+        status.textContent = 'Isi nama baru 1–30 karakter.';
+        return;
+      }
+      submit.disabled = true;
+      cancelBtn.disabled = true;
+      input.disabled = true;
+      status.textContent = 'Menyimpan nama baru ke OLT ' + row.source.name + '…';
+      try {
+        const res = await api('/api/onu/rename', {
+          host: row.source.host,
+          index: row.index,
+          mac: row.mac,
+          name: nextName,
+        });
+        status.textContent = res.message || 'Nama berhasil diubah.';
+        onRenamed?.(res.name || nextName);
+        setTimeout(() => {
+          if (dialog.open && byId('ops-title').textContent === 'Ubah Nama Pelanggan') {
+            dialog.close();
+          }
+        }, 600);
+      } catch (err) {
+        status.textContent = err.message || 'Gagal mengubah nama ONU.';
+        submit.disabled = false;
+        cancelBtn.disabled = false;
+        input.disabled = false;
+        input.focus();
+      }
+    });
+  }
+
+  function historyButton(cell, row, onRenamed) {
+    let wrap = cell.querySelector('.client-row-actions');
+    if (!row.mac) { wrap?.remove(); return; }
+    if (!wrap) {
+      wrap = element('div', null, 'client-row-actions');
+      cell.append(wrap);
     }
-    button.onclick = () => void showHistory(row);
+    let detailBtn = wrap.querySelector('.history-button');
+    if (!detailBtn) {
+      detailBtn = element('button', 'Detail Pelanggan', 'restart-button history-button');
+      detailBtn.type = 'button';
+      wrap.append(detailBtn);
+    }
+    detailBtn.onclick = () => void showHistory(row);
+
+    let renameBtn = wrap.querySelector('.rename-button');
+    if (row.source?.directRestart) {
+      if (!renameBtn) {
+        renameBtn = element('button', 'Ubah Nama', 'restart-button rename-button');
+        renameBtn.type = 'button';
+        wrap.append(renameBtn);
+      }
+      renameBtn.onclick = () => openRenameDialog(row, onRenamed);
+    } else {
+      renameBtn?.remove();
+    }
   }
 
   async function showOffline(initial = '7') {

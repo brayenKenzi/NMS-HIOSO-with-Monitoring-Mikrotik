@@ -1,3 +1,5 @@
+const crypto = require('node:crypto');
+
 function getBaseUrl(overrideUrl) {
   const raw = overrideUrl ?? process.env.GENIEACS_URL ?? '';
   const trimmed = String(raw).trim().replace(/\/+$/, '');
@@ -64,10 +66,10 @@ function detectWifiPaths(doc) {
   const pc = String(devId._ProductClass || '').toUpperCase();
   const wlan1 = doc?.InternetGatewayDevice?.LANDevice?.['1']?.WLANConfiguration?.['1'];
   const prefix = 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1';
+  const isHwtcZl = mfg.includes('HWTC') || pc.includes('ZL-2113');
   const isPskModel =
-    mfg.includes('HWTC') ||
+    isHwtcZl ||
     mfg.includes('HUAWEI') ||
-    pc.includes('ZL-2113') ||
     (!wlan1?.KeyPassphrase && Boolean(wlan1?.PreSharedKey));
 
   let passwordPath = prefix + '.KeyPassphrase';
@@ -96,11 +98,17 @@ function detectWifiPaths(doc) {
         wlan1?.KeyPassphrase ||
         wlan1?.PreSharedKey?.['1']?.PreSharedKey
       );
+  const secondaryPasswordPath =
+    isHwtcZl || (isPskModel && wlan1?.PreSharedKey?.['1']?.PreSharedKey?._writable === true)
+      ? prefix + '.PreSharedKey.1.PreSharedKey'
+      : null;
 
   return {
     ssidPath: prefix + '.SSID',
     passwordPath,
     passwordPaths,
+    secondaryPasswordPath,
+    isHwtcZl,
     isPskModel,
     hasExplicitPasswordNode,
   };
@@ -385,7 +393,7 @@ async function updateWifi(deviceId, { ssid, password, baseUrl: overrideUrl } = {
   let paths = detectWifiPaths(doc);
   if (hasPassword && !paths.hasExplicitPasswordNode) {
     const probeNames = paths.isPskModel
-      ? [paths.passwordPath]
+      ? [paths.passwordPath, ...(paths.secondaryPasswordPath ? [paths.secondaryPasswordPath] : [])]
       : [
           'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase',
           'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase',
@@ -426,6 +434,33 @@ async function updateWifi(deviceId, { ssid, password, baseUrl: overrideUrl } = {
     const err = new Error('GenieACS menolak perintah ubah Wi-Fi (HTTP ' + res.status + ').');
     err.status = 502;
     throw err;
+  }
+
+  if (hasPassword && paths.secondaryPasswordPath && paths.secondaryPasswordPath !== paths.passwordPath) {
+    let res2 = await nbiRequest(baseUrl, `/devices/${encodeURIComponent(deviceId)}/tasks?timeout=10000&connection_request`, {
+      method: 'POST',
+      body: {
+        name: 'setParameterValues',
+        parameterValues: [[paths.secondaryPasswordPath, password, 'xsd:string']],
+      },
+      timeoutMs: 11500,
+    }).catch(() => ({ ok: false }));
+
+    if (!res2.ok) {
+      const cachedSsid = readVal(doc?.InternetGatewayDevice?.LANDevice?.['1']?.WLANConfiguration?.['1']?.SSID);
+      const effectiveSsid = cleanSsid || (cachedSsid != null ? String(cachedSsid) : '');
+      if (effectiveSsid) {
+        const pskHex = crypto.pbkdf2Sync(password, effectiveSsid, 4096, 32, 'sha1').toString('hex');
+        await nbiRequest(baseUrl, `/devices/${encodeURIComponent(deviceId)}/tasks?timeout=10000&connection_request`, {
+          method: 'POST',
+          body: {
+            name: 'setParameterValues',
+            parameterValues: [[paths.secondaryPasswordPath, pskHex, 'xsd:string']],
+          },
+          timeoutMs: 11500,
+        }).catch(() => {});
+      }
+    }
   }
 
   summonCooldown.delete(baseUrl + '/' + deviceId);

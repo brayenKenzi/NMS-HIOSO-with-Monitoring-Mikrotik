@@ -441,9 +441,176 @@ async function restartRequest(req, res, devices, bindHost, port, audit, deleting
   }
 }
 
+/**
+ * Validates and normalizes an ONU name for HiOSO / HSGQ web submission.
+ */
+function sanitizeOnuName(raw, isHsgq = false) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 30) return null;
+  if (/['"<>&\\;\x00-\x1F\x7F]/.test(trimmed)) return null;
+  return isHsgq ? trimmed.replace(/\s+/g, '_') : trimmed;
+}
+
+/**
+ * Renames an ONU directly on a HiOSO or HSGQ OLT web interface and records audit state.
+ */
+async function renameRequest(req, res, devices, bindHost, port, audit) {
+  let auditId;
+  let attempted = false;
+
+  function reply(status, message, extra = {}) {
+    if (auditId != null) audit.finish(auditId, status, attempted);
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ message, ...extra }));
+  }
+
+  if (!isSameOriginAllowed(req, bindHost, port)) {
+    return reply(403, bindHost === '127.0.0.1'
+      ? 'Ubah nama langsung hanya tersedia dari dashboard lokal.'
+      : 'Permintaan ubah nama lintas origin ditolak.');
+  }
+
+  let data;
+  try {
+    let raw = '';
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > 1024) return reply(413, 'Permintaan terlalu besar.');
+    }
+    data = JSON.parse(raw);
+  } catch {
+    return reply(400, 'Permintaan tidak valid.');
+  }
+
+  const { host, index, mac, name } = data ?? {};
+  const device = devices.find(d => d.host === host);
+  const isHsgq = isHsgqDevice(device);
+  const cleanName = sanitizeOnuName(name, isHsgq);
+
+  if (!canRestart(device || host, bindHost) || typeof index !== 'string' || !/^\d+(?:\.\d+)*$/.test(index) ||
+      typeof mac !== 'string' || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) {
+    return reply(400, 'Target ONU tidak valid.');
+  }
+  if (!cleanName) {
+    return reply(400, 'Nama ONU wajib 1–30 karakter dan tidak boleh mengandung simbol < > " \' & \\ ;.');
+  }
+
+  const matchedRows = device?.rows.filter(row => row.index === index && row.mac === mac);
+  if (matchedRows?.length !== 1 || !device.updated || Date.now() - Date.parse(device.updated) > 240000) {
+    return reply(409, 'Target ONU belum terverifikasi di inventaris OLT.');
+  }
+
+  const oldName = matchedRows[0].name ? String(matchedRows[0].name).trim() : '';
+  const auditLabel = oldName ? oldName + ' → ' + cleanName : cleanName;
+  auditId = audit.begin(host, mac, 'rename', index, auditLabel);
+
+  const key = host + '/' + mac;
+  if (inFlight.has(key)) return reply(409, 'Permintaan untuk ONU ini masih diproses.');
+  inFlight.add(key);
+  const origin = 'http://' + host + (device?.webPort ? ':' + device.webPort : '');
+  const profile = getProfile(device || host);
+
+  try {
+    if (isHsgq) {
+      const parsed = decodeHsgqIndex(index);
+      if (!parsed) return reply(400, 'Indeks ONU HSGQ tidak valid.');
+      const { portId, onuId } = parsed;
+      const loginKey = crypto.createHash('md5')
+        .update(profile.username + ':' + profile.password)
+        .digest('hex');
+      const loginValue = Buffer.from(profile.password, 'utf8').toString('base64');
+      const login = await hsgqJsonRequest(origin, '/userlogin?form=login', {
+        method: 'set',
+        param: {
+          name: profile.username,
+          key: loginKey,
+          value: loginValue,
+          captcha_v: '',
+          captcha_f: '',
+        },
+      });
+      if (login.status !== 200 || !(login.json?.code === 1 || login.json?.code === 2) || !login.token) {
+        return reply(502, 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.');
+      }
+      try {
+        const tbl = await hsgqJsonRequest(origin, '/onutable', null, login.token);
+        if (tbl.status !== 200 || tbl.json?.code !== 1 || !Array.isArray(tbl.json.data)) {
+          return reply(502, 'Daftar ONU OLT HSGQ tidak bisa dibaca.');
+        }
+        const target = tbl.json.data.find(entry =>
+          String(entry.macaddr || '').toUpperCase() === mac &&
+          Number(entry.port_id) === portId &&
+          Number(entry.onu_id) === onuId
+        );
+        if (!target) {
+          return reply(409, 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.');
+        }
+        if (!devices.includes(device)) {
+          return reply(409, 'OLT sudah dihapus dari daftar pemantauan.');
+        }
+        attempted = true;
+        const renameRes = await hsgqJsonRequest(origin, '/onumgmt?form=config', {
+          method: 'set',
+          param: {
+            port_id: portId,
+            onu_id: onuId,
+            flags: 8,
+            fec_mode: 1,
+            onu_name: cleanName,
+            onu_desc: target.onu_desc || '',
+          },
+        }, login.token);
+        if (renameRes.status === 200 && renameRes.json?.code === 1) {
+          audit.renamed?.(device, mac, index, cleanName);
+          const label = 'PON ' + portId + ':' + onuId;
+          return reply(200, 'Nama ONU ' + label + ' berhasil diubah menjadi "' + cleanName + '".', { name: cleanName });
+        }
+        return reply(502, 'Perubahan nama ONU HSGQ belum terkonfirmasi.');
+      } finally {
+        await hsgqLogout(origin, profile.username, login.token);
+      }
+    }
+
+    const hiosoProfile = await resolveHiosoProfile(origin, profile);
+    const targets = await findTargets(origin, hiosoProfile, mac, false);
+    const duplicateInInventory = device.rows.filter(row => row.mac === mac).length > 1;
+    const target = selectTarget(targets, hiosoProfile, index, false, duplicateInInventory);
+    if (!target) return reply(409, targets.length
+      ? 'MAC terdaftar di beberapa ONU dan PON/ID target tidak bisa dipastikan.'
+      : 'MAC tidak ditemukan di daftar PON OLT.');
+    const { id, pon } = target;
+    const detail = '/onuConfig.asp?onuno=' + id + '&oltponno=' + pon;
+    const check = await oltRequest(origin, detail, profile);
+    if (check.status !== 200) return reply(502, 'Halaman ONU tidak bisa dibaca. HTTP ' + check.status + '.');
+    const html = check.html;
+    const fields = /var\s+onuinfo\s*=\s*new Array\(\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'(Up|Down)'/.exec(html);
+    const formId = /var\s+onuno\s*=\s*'([\d/]+:\d+)'/.exec(html)?.[1];
+    if (!fields || formId !== id || !/onuForm\.onuId\.value\s*=\s*onuno\b/.test(html) ||
+        fields[3].toUpperCase() !== mac || !/action\s*=\s*["']\/goform\/setOnu["']/i.test(html)) {
+      return reply(409, 'MAC atau formulir tidak cocok dengan data live OLT.');
+    }
+    if (!devices.includes(device)) return reply(409, 'OLT sudah dihapus dari daftar pemantauan.');
+    attempted = true;
+    const body = new URLSearchParams({ onuId: id, onuName: cleanName, onuOperation: 'nonOp' }).toString();
+    const response = await oltRequest(origin, '/goform/setOnu', profile, body, detail);
+    if (response.status === 200 && /Configure\s+Success!/i.test(response.html)) {
+      audit.renamed?.(device, mac, index, cleanName);
+      return reply(200, 'Nama ONU ' + id + ' berhasil diubah menjadi "' + cleanName + '".', { name: cleanName });
+    }
+    return reply(502, 'Perubahan nama belum terkonfirmasi di OLT.');
+  } catch {
+    return reply(502, attempted ? 'Hasil perubahan nama belum terkonfirmasi.' : 'Gagal menghubungi web admin OLT.');
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 module.exports = {
   canRestart,
   restartRequest,
+  renameRequest,
+  sanitizeOnuName,
   isSameOriginAllowed,
   isHsgqDevice,
   decodeHsgqIndex,

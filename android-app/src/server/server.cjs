@@ -6,7 +6,7 @@ const snmp = require('net-snmp');
 
 const { openStore } = require('./store.cjs');
 const { createRoutes, json } = require('./routes.cjs');
-const { canRestart, restartRequest, isSameOriginAllowed } = require('./restart-onu.cjs');
+const { canRestart, restartRequest, renameRequest, isSameOriginAllowed } = require('./restart-onu.cjs');
 const routerModule = require('./pppoe.cjs');
 const genieacs = require('./genieacs.cjs');
 const { page, operations, charts, worker, logo } = require('./static-assets.cjs');
@@ -843,6 +843,19 @@ function createNmsServer(dataDir, options = {}) {
             void poll(device);
           },
         }, deleting);
+      } else if (req.method === 'POST' && url.pathname === '/api/onu/rename') {
+        await renameRequest(req, res, devices, bindHost, activePort, {
+          begin: (host, mac, operation, index, label) =>
+            store.beginAudit(user.username, host, mac, operation, label || findClientName(host, mac, index), index),
+          finish: store.finishAudit,
+          renamed: (device, mac, index, newName) => {
+            for (const row of device.rows) {
+              if (row.index === index && row.mac === mac) row.name = newName;
+            }
+            try { store.saveOltCache(device.host, device.rows, device.updated); } catch {}
+            void poll(device);
+          },
+        });
       } else if (req.method === 'GET' && url.pathname === '/api/genieacs/device') {
         if (!genieacs.isConfigured(genieacsUrl)) {
           json(res, 200, { configured: false, found: false });

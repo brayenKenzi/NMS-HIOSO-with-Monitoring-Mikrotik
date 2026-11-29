@@ -11,7 +11,7 @@ const { openStore } = require('./server/store.cjs');
 const { createNmsServer, parseHiosoWebOverflow, fetchHiosoWebOverflow } = require('./server/server.cjs');
 const { pppoeView } = require('./server/pppoe.cjs');
 const { encodeWord, encodeSentence, runRosApiCommands, probeRosApi, closeAllRosApiSessions } = require('./server/ros-api.cjs');
-const { canRestart, restartRequest, isHsgqDevice, decodeHsgqIndex } = require('./server/restart-onu.cjs');
+const { canRestart, restartRequest, renameRequest, sanitizeOnuName, isHsgqDevice, decodeHsgqIndex } = require('./server/restart-onu.cjs');
 const genieacs = require('./server/genieacs.cjs');
 
 test('store initializes, handles admin setup, session, pin, and settings', async () => {
@@ -1467,10 +1467,12 @@ test('parseHiosoWebOverflow and fetchHiosoWebOverflow capture ONU IDs > 64 missi
   }
 });
 
-test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HWTC ZL-2113X without touching KeyPassphrase', async () => {
+test('GenieACS updateWifi probes and updates KeyPassphrase and PreSharedKey (with PBKDF2 fallback) for HWTC ZL-2113X', async () => {
   const nbiCalls = [];
   let expandedPsk = false;
-  let savedPsk = null;
+  let savedKp = null;
+  let savedRawPsk = null;
+  let rejectAsciiPsk = false;
 
   const mockGenie = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
@@ -1484,7 +1486,10 @@ test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HW
           SSID: { _value: 'RUMAH-ZL' },
           PreSharedKey: {
             _object: true,
-            1: { KeyPassphrase: { _value: savedPsk || 'passlama88', _writable: true } },
+            1: {
+              KeyPassphrase: { _value: savedKp || 'passlama88', _writable: true },
+              PreSharedKey: { _value: savedRawPsk || '', _writable: true },
+            },
           },
         }
       : {
@@ -1515,12 +1520,21 @@ test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HW
       if (body?.name === 'getParameterValues') {
         assert.deepEqual(body.parameterNames, [
           'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase',
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey',
         ]);
         expandedPsk = true;
       } else if (body?.name === 'setParameterValues') {
         for (const [p, v] of body.parameterValues || []) {
           if (p === 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase') {
-            savedPsk = v;
+            savedKp = v;
+          }
+          if (p === 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey') {
+            if (rejectAsciiPsk && !/^[0-9a-f]{64}$/i.test(v)) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ faultCode: '9007', faultString: 'Invalid parameter value' }));
+              return;
+            }
+            savedRawPsk = v;
           }
         }
       }
@@ -1536,6 +1550,7 @@ test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HW
   const genieUrl = 'http://127.0.0.1:' + mockGenie.address().port;
 
   try {
+    // Pass 1: ASCII accepted on both KeyPassphrase & PreSharedKey
     const result = await genieacs.updateWifi('HWTC-ZL%2D2113X-HWTCA905C310', {
       ssid: 'RUMAH-ZL-BARU',
       password: 'sandibaru2026',
@@ -1544,7 +1559,8 @@ test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HW
 
     assert.equal(result.ok, true);
     assert.equal(result.passwordPath, 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase');
-    assert.equal(savedPsk, 'sandibaru2026');
+    assert.equal(savedKp, 'sandibaru2026');
+    assert.equal(savedRawPsk, 'sandibaru2026');
 
     const gpvCalls = nbiCalls.filter(c => c.body?.name === 'getParameterValues');
     assert.equal(gpvCalls.length, 1);
@@ -1553,14 +1569,257 @@ test('GenieACS updateWifi probes and updates PreSharedKey.1.KeyPassphrase for HW
       false
     );
 
-    const spvCall = nbiCalls.find(c => c.body?.name === 'setParameterValues');
-    assert.ok(spvCall);
-    assert.deepEqual(spvCall.body.parameterValues, [
+    const spvCalls = nbiCalls.filter(c => c.body?.name === 'setParameterValues');
+    assert.equal(spvCalls.length, 2);
+    assert.deepEqual(spvCalls[0].body.parameterValues, [
       ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', 'RUMAH-ZL-BARU', 'xsd:string'],
       ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase', 'sandibaru2026', 'xsd:string'],
     ]);
+    assert.deepEqual(spvCalls[1].body.parameterValues, [
+      ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey', 'sandibaru2026', 'xsd:string'],
+    ]);
+
+    // Pass 2: CPE rejects non-hex PreSharedKey -> fallback sends 64-hex PBKDF2 key
+    rejectAsciiPsk = true;
+    const resultHex = await genieacs.updateWifi('HWTC-ZL%2D2113X-HWTCA905C310', {
+      ssid: 'RUMAH-ZL-HEX',
+      password: 'passwordhex88',
+      baseUrl: genieUrl,
+    });
+    assert.equal(resultHex.ok, true);
+    const expectedHex = crypto.pbkdf2Sync('passwordhex88', 'RUMAH-ZL-HEX', 4096, 32, 'sha1').toString('hex');
+    assert.equal(savedRawPsk, expectedHex);
   } finally {
     mockGenie.closeAllConnections?.();
     mockGenie.close();
+  }
+});
+
+test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates inventory & audit, rejects bad input/CSRF', async () => {
+  assert.equal(sanitizeOnuName('  Budi Santoso  ', false), 'Budi Santoso');
+  assert.equal(sanitizeOnuName('Budi Santoso', true), 'Budi_Santoso');
+  assert.equal(sanitizeOnuName('Bad<Name>', false), null);
+  assert.equal(sanitizeOnuName('', false), null);
+
+  const dir = mkdtempSync(join(tmpdir(), 'momo-rename-'));
+  let nms;
+  const hiosoPosts = [];
+  const hsgqSets = [];
+  let hiosoCurrentName = 'LAMA-HIOSO';
+  const authHeader = 'Basic ' + Buffer.from('admin:admin').toString('base64');
+
+  const hiosoServer = http.createServer(async (req, res) => {
+    if (req.headers.authorization !== authHeader) {
+      res.writeHead(401).end('Unauthorized');
+      return;
+    }
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/onuOverview.asp' && u.searchParams.get('oltponno') === '0/1') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>var ponOnuTable = new Array(
+  '0/1:1', '${hiosoCurrentName}', 'B4:E4:6B:6F:07:E7', 'Up',
+  '0/1:2', 'OFFLINE-OLD', 'B4:E4:6B:6F:07:E8', 'Down'
+);</script>`);
+      return;
+    }
+    if (u.pathname === '/onuOverview.asp') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>var ponOnuTable = new Array(\n);</script>`);
+      return;
+    }
+    if (u.pathname === '/onuConfig.asp') {
+      const id = u.searchParams.get('onuno') || '0/1:1';
+      const isSecond = id === '0/1:2';
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>
+var onuinfo = new Array('${id}', '${isSecond ? 'OFFLINE-OLD' : hiosoCurrentName}', '${isSecond ? 'b4:e4:6b:6f:07:e8' : 'b4:e4:6b:6f:07:e7'}', '${isSecond ? 'Down' : 'Up'}');
+var onuno = '${id}';
+onuForm.onuId.value = onuno;
+</script>
+<form action="/goform/setOnu" method="post">
+<input name="onuName" value="${isSecond ? 'OFFLINE-OLD' : hiosoCurrentName}">
+<select name="onuOperation"><option value="nonOp">---</option><option value="rebootOp">Reboot</option></select>
+</form>`);
+      return;
+    }
+    if (u.pathname === '/goform/setOnu' && req.method === 'POST') {
+      let body = '';
+      for await (const c of req) body += c;
+      hiosoPosts.push(body);
+      const p = new URLSearchParams(body);
+      hiosoCurrentName = p.get('onuName');
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body>Configure Success!</body></html>');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const validToken = 'tok-rename-1';
+  const expectedKey = crypto.createHash('md5').update('root:admin').digest('hex');
+  const hsgqServer = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    if (req.url === '/userlogin?form=login') {
+      if (body?.param?.name === 'root' && body?.param?.key === expectedKey) {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'x-token': validToken });
+        res.end(JSON.stringify({ code: 1 }));
+      } else {
+        res.writeHead(401).end();
+      }
+      return;
+    }
+    if (req.headers['x-token'] !== validToken) {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.url === '/onutable') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        code: 1,
+        data: [{ port_id: 1, onu_id: 1, onu_name: 'HSGQ-LAMA', onu_desc: 'ket', macaddr: '44:13:d0:2b:12:d5', status: 'Online' }],
+      }));
+      return;
+    }
+    if (req.url === '/onumgmt?form=config') {
+      hsgqSets.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, message: 'success' }));
+      return;
+    }
+    if (req.url === '/userlogin?form=logout') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1 }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await Promise.all([
+    new Promise(r => hiosoServer.listen(0, '127.0.0.1', r)),
+    new Promise(r => hsgqServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  try {
+    nms = createNmsServer(dir, {
+      port: 0,
+      seedOlts: [
+        { name: 'OLT HIOSO', host: '127.0.0.1', webPort: hiosoServer.address().port, vendor: 'hioso', adminUser: 'admin', adminPassword: 'admin', community: 'public', port: 161 },
+        { name: 'OLT HSGQ', host: '127.0.0.2', webPort: hsgqServer.address().port, vendor: 'hsgq', adminUser: 'root', adminPassword: 'admin', community: 'public', port: 161 },
+      ],
+    });
+    const [hiosoDev, hsgqDev] = nms.devices;
+    hiosoDev.updated = new Date().toISOString();
+    hiosoDev.rows = [
+      { index: '1.1.1', name: 'LAMA-HIOSO', mac: 'B4:E4:6B:6F:07:E7', status: 'Online', rx: -18 },
+      { index: '1.1.2', name: 'OFFLINE-OLD', mac: 'B4:E4:6B:6F:07:E8', status: 'Offline', rx: null },
+    ];
+    hsgqDev.updated = new Date().toISOString();
+    hsgqDev.rows = [
+      { index: '16777473', name: 'HSGQ-LAMA', mac: '44:13:D0:2B:12:D5', status: 'Online', rx: -17 },
+    ];
+    // Route HSGQ test OLT host 127.0.0.2 also reachable on Windows loopback
+    const srvPort = await nms.start();
+
+    const setupRes = await fetch('http://127.0.0.1:' + srvPort + '/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    const cookie = (setupRes.headers.get('set-cookie') || '').split(';')[0];
+
+    // 1. CSRF blocked
+    const csrf = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://evil.example' },
+      body: JSON.stringify({ host: '127.0.0.1', index: '1.1.1', mac: 'B4:E4:6B:6F:07:E7', name: 'BARU' }),
+    });
+    assert.equal(csrf.status, 403);
+
+    // 2. Invalid characters rejected
+    const badName = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://127.0.0.1:' + srvPort },
+      body: JSON.stringify({ host: '127.0.0.1', index: '1.1.1', mac: 'B4:E4:6B:6F:07:E7', name: '<script>' }),
+    });
+    assert.equal(badName.status, 400);
+
+    // 3. Rename HiOSO Online ONU
+    const r1 = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://127.0.0.1:' + srvPort },
+      body: JSON.stringify({ host: '127.0.0.1', index: '1.1.1', mac: 'B4:E4:6B:6F:07:E7', name: 'PAK BUDI' }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).name, 'PAK BUDI');
+    assert.equal(hiosoDev.rows[0].name, 'PAK BUDI');
+    const p1 = new URLSearchParams(hiosoPosts[0]);
+    assert.equal(p1.get('onuId'), '0/1:1');
+    assert.equal(p1.get('onuName'), 'PAK BUDI');
+    assert.equal(p1.get('onuOperation'), 'nonOp');
+
+    // 4. Rename HiOSO Offline ONU (also allowed)
+    const r2 = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://127.0.0.1:' + srvPort },
+      body: JSON.stringify({ host: '127.0.0.1', index: '1.1.2', mac: 'B4:E4:6B:6F:07:E8', name: 'IBU SITI' }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(hiosoDev.rows[1].name, 'IBU SITI');
+
+    // 5. Rename HSGQ ONU (tests flags:8 + whitespace -> underscore)
+    // Call renameRequest directly with HSGQ device bound to 127.0.0.1 webPort
+    const hsgqLocalDev = {
+      name: 'HSGQ LOCAL',
+      host: '127.0.0.1',
+      webPort: hsgqServer.address().port,
+      vendor: 'hsgq',
+      adminUser: 'root',
+      adminPassword: 'admin',
+      updated: new Date().toISOString(),
+      rows: [{ index: '16777473', name: 'HSGQ-LAMA', mac: '44:13:D0:2B:12:D5', status: 'Online', rx: -17 }],
+    };
+    const hsgqProxy = http.createServer(async (req, res) => {
+      await renameRequest(req, res, [hsgqLocalDev], '127.0.0.1', hsgqProxy.address().port, {
+        begin: () => 1,
+        finish: () => {},
+        renamed: (d, mac, idx, newName) => {
+          d.rows.find(x => x.index === idx && x.mac === mac).name = newName;
+        },
+      });
+    });
+    await new Promise(r => hsgqProxy.listen(0, '127.0.0.1', r));
+    try {
+      const pPort = hsgqProxy.address().port;
+      const r3 = await fetch('http://127.0.0.1:' + pPort + '/api/onu/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:' + pPort, Origin: 'http://127.0.0.1:' + pPort },
+        body: JSON.stringify({ host: '127.0.0.1', index: '16777473', mac: '44:13:D0:2B:12:D5', name: 'WARUNG KOPI' }),
+      });
+      assert.equal(r3.status, 200);
+      assert.equal((await r3.json()).name, 'WARUNG_KOPI');
+      assert.equal(hsgqLocalDev.rows[0].name, 'WARUNG_KOPI');
+      assert.equal(hsgqSets.length, 1);
+      assert.equal(hsgqSets[0].param.flags, 8);
+      assert.equal(hsgqSets[0].param.onu_name, 'WARUNG_KOPI');
+      assert.equal(hsgqSets[0].param.onu_desc, 'ket');
+    } finally {
+      hsgqProxy.closeAllConnections?.();
+      hsgqProxy.close();
+    }
+
+    // 6. Audit log recorded rename action
+    const auditRes = await fetch('http://127.0.0.1:' + srvPort + '/api/audit', { headers: { Cookie: cookie } });
+    const audits = await auditRes.json();
+    assert.ok(audits.some(a => a.operation === 'rename' && a.outcome === 'sent' && a.mac === 'B4:E4:6B:6F:07:E7'));
+  } finally {
+    try { nms?.stop(); } catch {}
+    hiosoServer.closeAllConnections?.();
+    hiosoServer.close();
+    hsgqServer.closeAllConnections?.();
+    hsgqServer.close();
+    await new Promise(r => setTimeout(r, 100));
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
