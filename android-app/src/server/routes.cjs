@@ -359,7 +359,9 @@ function createRoutes(store, port, olts, findClientName, clients, routerModule, 
 
     if (req.method !== 'GET') return user;
 
-    if (path === '/api/alarms') json(res, 200, store.alarms());
+    if (path === '/api/alarms') {
+      json(res, 200, url.searchParams.get('grouped') === '1' ? store.alarmsByDay() : store.alarms());
+    }
     else if (path === '/api/audit' || path === '/api/technicians') {
       if (user.role !== 'admin') json(res, 403, { message: 'Khusus admin.' });
       else if (path === '/api/audit') {

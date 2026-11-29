@@ -6,6 +6,11 @@ const { supabase } = require('./supabase.cjs');
 const derive = promisify(scrypt);
 const day = 86400000;
 const RETENTION_DAYS = 7;
+const WITA_OFFSET_MS = 8 * 3600 * 1000;
+
+function startOfWitaDay(now = Date.now()) {
+  return Math.floor((now + WITA_OFFSET_MS) / day) * day - WITA_OFFSET_MS;
+}
 
 function openStore(path) {
   const db = new DatabaseSync(path);
@@ -537,6 +542,30 @@ function openStore(path) {
     },
     users: () => sql('SELECT username,role FROM users ORDER BY role,username').all(),
     alarms: () => sql('SELECT * FROM alarms ORDER BY until IS NOT NULL,id DESC LIMIT 500').all(),
+    startOfWitaDay,
+    alarmsByDay(now = Date.now()) {
+      const todayStart = startOfWitaDay(now);
+      const rows = sql('SELECT * FROM alarms ORDER BY until IS NOT NULL,id DESC LIMIT 1000').all();
+      const today = rows.filter(row => row.at >= todayStart);
+      const history = rows
+        .filter(row => row.at < todayStart)
+        .sort((a, b) => (b.at - a.at) || (b.id - a.id));
+      const isMassOrOlt = row => row.kind === 'mass' || row.kind === 'olt';
+      return {
+        todayStart,
+        today,
+        history,
+        summary: {
+          todayActive: today.filter(a => a.until === null).length,
+          todayResolved: today.filter(a => a.until !== null).length,
+          todayTotal: today.length,
+          todayMassOlt: today.filter(isMassOrOlt).length,
+          historyTotal: history.length,
+          historyStillDown: history.filter(a => a.until === null).length,
+          historyMassOlt: history.filter(isMassOrOlt).length,
+        },
+      };
+    },
     async audits() {
       try {
         const cloudLog = await supabase.getAuditLog(500);

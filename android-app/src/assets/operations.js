@@ -68,14 +68,45 @@ const nmsOperations = (() => {
     }
   }
 
+  function formatDuration(ms) {
+    const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+    if (secs < 60) return secs + 'd';
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return mins + 'm ' + (secs % 60) + 'd';
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + 'j ' + (mins % 60) + 'm';
+    const days = Math.floor(hrs / 24);
+    return days + 'h ' + (hrs % 24) + 'j';
+  }
+
+  function witaDateKey(ts) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Makassar', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date(ts));
+  }
+
+  function witaDateLabel(ts) {
+    return new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Makassar', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric',
+    }).format(new Date(ts));
+  }
+
+  function witaClock(ts) {
+    return new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }).format(new Date(ts)) + ' WITA';
+  }
+
   async function refreshAlarms() {
     try {
-      const records = await api('/api/alarms');
-      const active = records.filter(alarm => alarm.until === null);
-      alarmMenu.textContent = active.length ? 'Alarm (' + active.length + ')' : 'Alarm';
-      const maximum = Math.max(0, ...records.map(alarm => alarm.id));
+      const payload = await api('/api/alarms?grouped=1');
+      const todayList = Array.isArray(payload?.today) ? payload.today : [];
+      const historyList = Array.isArray(payload?.history) ? payload.history : [];
+      const activeToday = todayList.filter(alarm => alarm.until === null);
+      alarmMenu.textContent = activeToday.length ? 'Alarm (' + activeToday.length + ')' : 'Alarm';
+      const maximum = Math.max(0, ...todayList.map(a => a.id), ...historyList.map(a => a.id));
       if (currentAlarmId !== null) {
-        for (const alarm of active.filter(item => item.id > currentAlarmId)) {
+        for (const alarm of activeToday.filter(item => item.id > currentAlarmId)) {
           if (window.AndroidNotifier && typeof window.AndroidNotifier.postNotification === 'function') {
             try { window.AndroidNotifier.postNotification(alarm.title, alarm.detail); } catch {}
           }
@@ -87,25 +118,177 @@ const nmsOperations = (() => {
         }
       }
       currentAlarmId = Math.max(currentAlarmId ?? 0, maximum);
-      return records;
+      return payload;
     } catch {
       return null;
     }
   }
 
+  function renderAlarmCard(alarm, isHistoryTab) {
+    const isActive = alarm.until === null;
+    const cardClass = 'alarm-card ' + (!isActive ? 'is-resolved' : isHistoryTab ? 'is-stale-down' : 'is-active');
+    const card = element('article', null, cardClass);
+
+    const top = element('div', null, 'alarm-card-top');
+    const titleWrap = element('div', null, 'alarm-card-title');
+    const statusText = !isActive ? 'Pulih' : isHistoryTab ? 'Masih Down' : 'Aktif';
+    const statusCls = !isActive ? 'b-resolved' : isHistoryTab ? 'b-stale' : 'b-active';
+    titleWrap.append(element('span', statusText, 'alarm-badge ' + statusCls));
+
+    const kindMap = { olt: ['OLT', 'b-olt'], mass: ['Massal', 'b-mass'], onu: ['ONU', 'b-onu'] };
+    const [kindLabel, kindCls] = kindMap[alarm.kind] || ['ONU', 'b-onu'];
+    titleWrap.append(element('span', kindLabel, 'alarm-badge ' + kindCls));
+    titleWrap.append(element('strong', alarm.title || 'Alarm'));
+
+    const durMs = (alarm.until ?? Date.now()) - alarm.at;
+    const timeLabel = witaClock(alarm.at);
+    const rightTime = element('span', timeLabel, 'alarm-card-time');
+    top.append(titleWrap, rightTime);
+
+    const detail = element('p', alarm.detail || '—', 'alarm-card-detail');
+    const durText = alarm.until
+      ? 'Durasi ' + formatDuration(durMs)
+      : (isHistoryTab ? 'Belum pulih (' + formatDuration(durMs) + ')' : 'Berlangsung ' + formatDuration(durMs));
+    const metaParts = ['Mulai ' + witaClock(alarm.at)];
+    if (alarm.until) metaParts.push('Pulih ' + witaClock(alarm.until));
+    metaParts.push(durText);
+    const meta = element('p', metaParts.join(' · '), 'alarm-card-meta');
+
+    card.append(top, detail, meta);
+    return card;
+  }
+
   alarmMenu.addEventListener('click', async () => {
-    const target = open('Alarm jaringan');
-    const records = await refreshAlarms();
-    if (!dialog.open || byId('ops-title').textContent !== 'Alarm jaringan') return;
+    const target = open('Alarm & Log Jaringan');
+    const payload = await refreshAlarms();
+    if (!dialog.open || byId('ops-title').textContent !== 'Alarm & Log Jaringan') return;
+    if (!payload) {
+      target.replaceChildren(element('p', 'Alarm tidak bisa dimuat.'));
+      return;
+    }
+
+    let activeTab = 'today';
+    const todayList = Array.isArray(payload.today) ? payload.today : [];
+    const historyList = Array.isArray(payload.history) ? payload.history : [];
+    const summary = payload.summary || {};
+
+    const head = element('div', null, 'alarm-head');
+    const tabs = element('div', null, 'alarm-tabs');
+    const todayTabBtn = element('button', 'Alarm Hari Ini (' + (summary.todayTotal ?? todayList.length) + ')', 'range-pill');
+    todayTabBtn.type = 'button';
+    const logTabBtn = element('button', 'Log Alarm (' + (summary.historyTotal ?? historyList.length) + ')', 'range-pill');
+    logTabBtn.type = 'button';
+    tabs.append(todayTabBtn, logTabBtn);
+
+    const notifWrap = element('div', null, 'alarm-notif-wrap');
     const button = element('button', 'Aktifkan notifikasi', 'restart-button');
     button.type = 'button';
     button.disabled = Boolean(notificationRegistration);
     const status = element('p', notificationRegistration ? 'Notifikasi aktif saat dashboard ini terbuka.' : '');
     status.setAttribute('role', 'status');
     button.addEventListener('click', () => void enableNotifications(button, status));
-    target.replaceChildren(button, status, records ? items(records, alarm =>
-      (alarm.until ? 'Pulih' : 'Aktif') + ' · ' + alarm.title + ' · ' + alarm.detail + ' · ' + time(alarm.at),
-    'Belum ada alarm.') : element('p', 'Alarm tidak bisa dimuat.'));
+    notifWrap.append(button, status);
+    head.append(tabs, notifWrap);
+
+    const kpiRow = element('div', null, 'alarm-kpis');
+    const filterRow = element('div', null, 'alarm-filters');
+    const searchInput = element('input');
+    Object.assign(searchInput, { type: 'search', placeholder: 'Cari OLT, pelanggan, atau detail…' });
+    const kindSelect = element('select');
+    for (const [val, label] of [['', 'Semua Jenis'], ['onu', 'Pelanggan Offline (ONU)'], ['mass', 'Gangguan Massal'], ['olt', 'OLT']]) {
+      kindSelect.add(new Option(label, val));
+    }
+    const statusSelect = element('select');
+    for (const [val, label] of [['', 'Semua Status'], ['active', 'Aktif / Belum Pulih'], ['resolved', 'Sudah Pulih']]) {
+      statusSelect.add(new Option(label, val));
+    }
+    filterRow.append(searchInput, kindSelect, statusSelect);
+
+    const listBox = element('div');
+
+    function renderKpi(label, val, cls) {
+      const box = element('div', null, 'alarm-kpi ' + (cls || ''));
+      box.append(element('span', label), element('strong', String(val)));
+      return box;
+    }
+
+    function renderView() {
+      const isHist = activeTab === 'history';
+      todayTabBtn.setAttribute('aria-pressed', String(!isHist));
+      logTabBtn.setAttribute('aria-pressed', String(isHist));
+
+      if (!isHist) {
+        kpiRow.replaceChildren(
+          renderKpi('Aktif Hari Ini', summary.todayActive ?? todayList.filter(a => a.until === null).length, 'is-red'),
+          renderKpi('Pulih Hari Ini', summary.todayResolved ?? todayList.filter(a => a.until !== null).length, 'is-green'),
+          renderKpi('Total Hari Ini', summary.todayTotal ?? todayList.length, 'is-blue'),
+          renderKpi('OLT / Massal', summary.todayMassOlt ?? 0, 'is-amber')
+        );
+      } else {
+        kpiRow.replaceChildren(
+          renderKpi('Total Arsip (≤ 7 Hari)', summary.historyTotal ?? historyList.length, 'is-blue'),
+          renderKpi('Masih Down Lama', summary.historyStillDown ?? historyList.filter(a => a.until === null).length, 'is-amber'),
+          renderKpi('Sudah Pulih', (summary.historyTotal ?? historyList.length) - (summary.historyStillDown ?? 0), 'is-green'),
+          renderKpi('OLT / Massal', summary.historyMassOlt ?? 0, 'is-red')
+        );
+      }
+
+      const source = isHist ? historyList : todayList;
+      const q = searchInput.value.trim().toLowerCase();
+      const k = kindSelect.value;
+      const st = statusSelect.value;
+      const filtered = source.filter(a => {
+        if (k && a.kind !== k) return false;
+        if (st === 'active' && a.until !== null) return false;
+        if (st === 'resolved' && a.until === null) return false;
+        if (q && ![a.title, a.detail, a.kind, a.key].join(' ').toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      if (!filtered.length) {
+        const emptyText = source.length
+          ? 'Tidak ada catatan yang cocok dengan filter.'
+          : (isHist ? 'Belum ada arsip log alarm dari hari sebelumnya.' : 'Tidak ada alarm untuk hari ini.');
+        listBox.replaceChildren(element('p', emptyText, 'genieacs-meta'));
+        return;
+      }
+
+      if (!isHist) {
+        const stack = element('div', null, 'alarm-list');
+        for (const alarm of filtered) stack.append(renderAlarmCard(alarm, false));
+        listBox.replaceChildren(stack);
+        return;
+      }
+
+      const groups = new Map();
+      for (const alarm of filtered) {
+        const dk = witaDateKey(alarm.at);
+        if (!groups.has(dk)) groups.set(dk, { label: witaDateLabel(alarm.at), items: [] });
+        groups.get(dk).items.push(alarm);
+      }
+      const frag = document.createDocumentFragment();
+      for (const group of groups.values()) {
+        const stillDown = group.items.filter(a => a.until === null).length;
+        const gHead = element('div', null, 'alarm-group-head');
+        gHead.append(
+          element('span', group.label),
+          element('small', group.items.length + ' kejadian' + (stillDown ? ' · ' + stillDown + ' masih down' : ''))
+        );
+        const stack = element('div', null, 'alarm-list');
+        for (const alarm of group.items) stack.append(renderAlarmCard(alarm, true));
+        frag.append(gHead, stack);
+      }
+      listBox.replaceChildren(frag);
+    }
+
+    todayTabBtn.onclick = () => { activeTab = 'today'; renderView(); };
+    logTabBtn.onclick = () => { activeTab = 'history'; renderView(); };
+    searchInput.addEventListener('input', renderView);
+    kindSelect.addEventListener('change', renderView);
+    statusSelect.addEventListener('change', renderView);
+
+    target.replaceChildren(head, kpiRow, filterRow, listBox);
+    renderView();
   });
 
   byId('admin-menu').addEventListener('click', async () => {

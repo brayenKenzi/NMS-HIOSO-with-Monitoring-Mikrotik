@@ -1832,3 +1832,74 @@ onuForm.onuId.value = onuno;
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('alarmsByDay separates today WITA alarms from past-day logs and /api/alarms?grouped=1 exposes summary', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'momo-alarm-day-'));
+  let nms;
+  try {
+    const dbPath = join(dir, 'alarms.sqlite');
+    const store = openStore(dbPath);
+    const now = Date.now();
+    const todayStart = store.startOfWitaDay(now);
+    store.close();
+
+    const rawDb = new DatabaseSync(dbPath);
+    const ins = rawDb.prepare('INSERT INTO alarms(key,at,until,kind,title,detail) VALUES(?,?,?,?,?,?)');
+    // Today WITA: 1 active onu, 1 resolved mass
+    ins.run('onu:today-act', todayStart + 60000, null, 'onu', 'Pelanggan offline', 'OLT A · BUDI');
+    ins.run('pon:today-res', todayStart + 1000, todayStart + 120000, 'mass', 'Gangguan massal', 'OLT A · 4 ONU');
+    // Yesterday WITA (1ms before todayStart) + 3 days ago: moved to history log
+    ins.run('onu:yest-still', todayStart - 1, null, 'onu', 'Pelanggan offline', 'OLT B · LAMA DOWN');
+    ins.run('olt:3d-res', todayStart - 3 * 86400000, todayStart - 3 * 86400000 + 300000, 'olt', 'OLT tidak terjangkau', 'OLT B');
+    rawDb.close();
+
+    const reopened = openStore(dbPath);
+    const grouped = reopened.alarmsByDay(now);
+    assert.equal(grouped.todayStart, todayStart);
+    assert.equal(grouped.today.length, 2);
+    assert.equal(grouped.today[0].key, 'onu:today-act'); // active first
+    assert.equal(grouped.history.length, 2);
+    assert.equal(grouped.history[0].key, 'onu:yest-still'); // newest past first
+    assert.equal(grouped.history[1].key, 'olt:3d-res');
+    assert.deepEqual(grouped.summary, {
+      todayActive: 1,
+      todayResolved: 1,
+      todayTotal: 2,
+      todayMassOlt: 1,
+      historyTotal: 2,
+      historyStillDown: 1,
+      historyMassOlt: 1,
+    });
+    reopened.close();
+
+    // Verify HTTP endpoint /api/alarms vs /api/alarms?grouped=1
+    nms = createNmsServer(dir, {
+      port: 0,
+      seedOlts: [{ name: 'OLT TEST', host: '192.168.100.2', community: 'public', port: 161 }],
+    });
+    // Wait until db initialized with same path or write into nms dir's nms-data.sqlite
+    const port = await nms.start();
+    const setupRes = await fetch('http://127.0.0.1:' + port + '/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    const cookie = (setupRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const flatRes = await fetch('http://127.0.0.1:' + port + '/api/alarms', { headers: { Cookie: cookie } });
+    assert.equal(flatRes.status, 200);
+    assert.equal(Array.isArray(await flatRes.json()), true);
+
+    const grpRes = await fetch('http://127.0.0.1:' + port + '/api/alarms?grouped=1', { headers: { Cookie: cookie } });
+    assert.equal(grpRes.status, 200);
+    const grpBody = await grpRes.json();
+    assert.equal(Array.isArray(grpBody.today), true);
+    assert.equal(Array.isArray(grpBody.history), true);
+    assert.ok(grpBody.summary && typeof grpBody.todayStart === 'number');
+  } finally {
+    try { nms?.stop(); } catch {}
+    await new Promise(r => setTimeout(r, 100));
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
