@@ -237,7 +237,9 @@ function oltRequest(origin, path, profile, body, referer, timeoutMs = 7000) {
  */
 async function saveHiosoConfig(origin, profile) {
   try {
-    const res = await oltRequest(origin, '/goform/saveConfiguration?savecfg=', profile, null, '/system_save.asp', 12000);
+    const page = await oltRequest(origin, '/system_save.asp', profile, null, null, 6000);
+    if (page.status !== 200) return false;
+    const res = await oltRequest(origin, '/goform/saveConfiguration?savecfg=', profile, null, '/system_save.asp', 15000);
     return res.status >= 200 && res.status < 400;
   } catch {
     return false;

@@ -1661,10 +1661,15 @@ onuForm.onuId.value = onuno;
       res.end('<html><body>Configure Success!</body></html>');
       return;
     }
+    if (u.pathname === '/system_save.asp') {
+      res.writeHead(hiosoSaveStatus, { 'Content-Type': 'text/html' });
+      res.end(hiosoSaveStatus === 200 ? '<html><body><form action="/goform/saveConfiguration"></form></body></html>' : '<html><body>Not found</body></html>');
+      return;
+    }
     if (u.pathname === '/goform/saveConfiguration') {
       hiosoSaveCalls.push(u.search);
-      res.writeHead(hiosoSaveStatus, { 'Content-Type': 'text/html' });
-      res.end(hiosoSaveStatus === 200 ? '<html><body>Save OK</body></html>' : '<html><body>Not found</body></html>');
+      res.writeHead(hiosoSaveStatus === 200 ? 302 : hiosoSaveStatus, { 'Content-Type': 'text/html', Location: '/message.asp?msg=21' });
+      res.end('<html><body>Moved</body></html>');
       return;
     }
     res.writeHead(404).end();
@@ -1778,7 +1783,7 @@ onuForm.onuId.value = onuno;
     assert.equal(p1.get('onuName'), 'PAK BUDI');
     assert.equal(p1.get('onuOperation'), 'nonOp');
 
-    // 4. Rename HiOSO Offline ONU (also allowed) when /goform/saveConfiguration returns 404 (2-port HiOSO compatibility)
+    // 4. Rename HiOSO Offline ONU (also allowed) when /system_save.asp returns 404 (2-port HiOSO compatibility)
     hiosoSaveStatus = 404;
     const r2 = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
       method: 'POST',
@@ -1789,7 +1794,7 @@ onuForm.onuId.value = onuno;
     const r2Body = await r2.json();
     assert.equal(r2Body.name, 'IBU SITI');
     assert.equal(r2Body.savedToFlash, false);
-    assert.equal(hiosoSaveCalls.length, 2);
+    assert.equal(hiosoSaveCalls.length, 1);
     assert.equal(hiosoDev.rows[1].name, 'IBU SITI');
     assert.equal(hiosoDev.metaNames.get('1.1.2'), 'IBU SITI');
 
