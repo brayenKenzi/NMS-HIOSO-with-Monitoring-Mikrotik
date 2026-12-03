@@ -214,6 +214,13 @@ function extractDeviceSummary(doc) {
   };
 }
 
+function macDistance(a, b) {
+  if (!a || !b || a.length !== 12 || b.length !== 12) return null;
+  if (a.slice(0, 6) !== b.slice(0, 6)) return null;
+  const diff = BigInt('0x' + a) - BigInt('0x' + b);
+  return diff < 0n ? -diff : diff;
+}
+
 function scoreDeviceMatch(doc, targetUser, targetMac) {
   let score = 0;
   if (targetUser) {
@@ -248,7 +255,11 @@ function scoreDeviceMatch(doc, targetUser, targetMac) {
     });
     if (candidates.includes(targetMac)) score = Math.max(score, 3);
     else if (candidates.some(m => m.slice(0, 11) === targetPrefix11)) score = Math.max(score, 2);
-    else if (candidates.some(m => m.slice(0, 10) === targetPrefix10)) score = Math.max(score, 1);
+    else if (candidates.some(m => {
+      if (m.slice(0, 10) === targetPrefix10) return true;
+      const d = macDistance(targetMac, m);
+      return d !== null && d <= 16n;
+    })) score = Math.max(score, 1);
   }
 
   return score;

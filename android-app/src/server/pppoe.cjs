@@ -333,6 +333,13 @@ function disambiguateByName(rowName, sessions) {
   return matched.length === 1 ? matched[0] : null;
 }
 
+function macDistance(a, b) {
+  if (!a || !b || a.length !== 12 || b.length !== 12) return null;
+  if (a.slice(0, 6) !== b.slice(0, 6)) return null;
+  const diff = BigInt('0x' + a) - BigInt('0x' + b);
+  return diff < 0n ? -diff : diff;
+}
+
 function buildMatcher(inventory, sessions) {
   const activeInventory = inventory.filter(r => r.status !== 'Offline' && macKey(r.mac));
   const exactSessions = group(sessions, s => s.mac);
@@ -377,6 +384,34 @@ function buildMatcher(inventory, sessions) {
   const rem2Inv = rem1Inv.filter(r => !p11ClaimedInvMacs.has(macKey(r.mac)));
   const p10Sessions = group(rem2Sessions, s => s.mac.slice(0, 10));
   const p10Inv = group(rem2Inv, r => macKey(r.mac).slice(0, 10));
+  const p10ClaimedSessionMacs = new Set();
+  const p10ClaimedInvMacs = new Set();
+  const p10DirectMatch = new Map();
+  const p10NamedMatch = new Map();
+
+  for (const [p10, cands] of p10Sessions) {
+    const peers = p10Inv.get(p10) ?? [];
+    if (cands.length === 1 && peers.length === 1) {
+      p10ClaimedSessionMacs.add(cands[0].mac);
+      p10ClaimedInvMacs.add(macKey(peers[0].mac));
+      p10DirectMatch.set(macKey(peers[0].mac), cands[0]);
+      continue;
+    }
+    if (peers.length >= 1) {
+      for (const peer of peers) {
+        const byName = disambiguateByName(peer.name, cands);
+        if (byName && !p10ClaimedSessionMacs.has(byName.mac)) {
+          p10ClaimedSessionMacs.add(byName.mac);
+          p10ClaimedInvMacs.add(macKey(peer.mac));
+          p10NamedMatch.set((peer.name || '') + '\0' + macKey(peer.mac), byName);
+        }
+      }
+    }
+  }
+
+  // Tier 4: Cross-byte numeric MAC proximity (<= 16 addresses within same 6-char OUI, e.g. 87:FE vs 88:03)
+  const rem3Sessions = rem2Sessions.filter(s => !p10ClaimedSessionMacs.has(s.mac));
+  const rem3Inv = rem2Inv.filter(r => !p10ClaimedInvMacs.has(macKey(r.mac)));
 
   return function matchRow(row) {
     const full = macKey(row.mac);
@@ -405,17 +440,36 @@ function buildMatcher(inventory, sessions) {
       return byName ? { ...byName, state: 'prefix' } : { state: 'ambiguous' };
     }
 
-    const p10 = full.slice(0, 10);
-    const cand = p10Sessions.get(p10);
-    if (!cand?.length) return { state: 'unmatched' };
+    const direct10 = p10DirectMatch.get(full);
+    if (direct10) return { ...direct10, state: 'prefix' };
+    const named10 = p10NamedMatch.get((row.name || '') + '\0' + full);
+    if (named10) return { ...named10, state: 'prefix' };
 
-    const peers = p10Inv.get(p10) ?? [];
-    if (cand.length === 1 && peers.length <= 1) {
-      return { ...cand[0], state: 'prefix' };
+    const p10 = full.slice(0, 10);
+    const p10Cands = (p10Sessions.get(p10) ?? []).filter(s => !p10ClaimedSessionMacs.has(s.mac));
+    if (p10Cands.length) {
+      const p10Peers = (p10Inv.get(p10) ?? []).filter(r => !p10ClaimedInvMacs.has(macKey(r.mac)));
+      if (p10Cands.length === 1 && p10Peers.length <= 1) {
+        return { ...p10Cands[0], state: 'prefix' };
+      }
+      const byName = disambiguateByName(row.name, p10Cands);
+      return byName ? { ...byName, state: 'prefix' } : { state: 'ambiguous' };
     }
 
-    const byName = disambiguateByName(row.name, cand);
-    if (byName) return { ...byName, state: 'prefix' };
+    const nearSessions = rem3Sessions.filter(s => {
+      const d = macDistance(full, s.mac);
+      return d !== null && d <= 16n;
+    });
+    if (!nearSessions.length) return { state: 'unmatched' };
+    if (nearSessions.length === 1) {
+      const nearPeers = rem3Inv.filter(r => {
+        const d = macDistance(macKey(r.mac), nearSessions[0].mac);
+        return d !== null && d <= 16n;
+      });
+      if (nearPeers.length <= 1) return { ...nearSessions[0], state: 'prefix' };
+    }
+    const byNearName = disambiguateByName(row.name, nearSessions);
+    if (byNearName) return { ...byNearName, state: 'prefix' };
     return { state: 'ambiguous' };
   };
 }

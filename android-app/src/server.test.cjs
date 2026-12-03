@@ -1982,3 +1982,40 @@ test('pppoeView 3-tier matcher resolves 11-char MAC prefixes without ambiguity a
   assert.equal(mAfra.state, 'prefix');
   assert.equal(mAfra.username, 'AFRA-MOLINOW');
 });
+
+test('pppoeView Tier 4 matcher resolves cross-byte nearby MAC addresses (<= 16n) without false positives', () => {
+  const rowMts = { index: '1.1.17', name: 'MTS', mac: '44:FB:5A:2A:88:03', status: 'Online' };
+  const rowFarModem = { index: '1.1.18', name: 'OTHER', mac: '44:FB:5A:2A:88:20', status: 'Online' };
+  const rowOfflineNearby = { index: '1.1.19', name: 'OLD-OFFLINE', mac: '44:FB:5A:2A:87:FC', status: 'Offline' };
+
+  const oltHosts = ['192.168.0.77'];
+  const devices = [
+    {
+      host: '192.168.0.77',
+      updated: '2026-12-03T09:50:00.000Z',
+      pollFailed: false,
+      rows: [rowMts, rowFarModem, rowOfflineNearby],
+    },
+  ];
+
+  const view = pppoeView(devices, {
+    configured: true,
+    available: true,
+    active: [
+      { mac: '44FB5A2A87FE', username: 'MTS', address: '10.28.0.10', uptime: '5h', routerId: 'r-3-73ad29', routerName: 'RB BANGOMOLUNOW', oltHosts },
+    ],
+  });
+
+  // 44:FB:5A:2A:88:03 vs 44:FB:5A:2A:87:FE -> diff = 5 (<= 16), same OUI 44FB5A
+  const mMts = view.match(rowMts, '192.168.0.77');
+  assert.equal(mMts.state, 'prefix');
+  assert.equal(mMts.username, 'MTS');
+
+  // 44:FB:5A:2A:88:20 vs 44:FB:5A:2A:87:FE -> diff = 34 (> 16), stays unmatched
+  const mFar = view.match(rowFarModem, '192.168.0.77');
+  assert.equal(mFar.state, 'unmatched');
+
+  // Offline ONU never claims sessions and does not block MTS
+  const mOffline = view.match(rowOfflineNearby, '192.168.0.77');
+  assert.equal(mOffline.state, 'unmatched');
+});
