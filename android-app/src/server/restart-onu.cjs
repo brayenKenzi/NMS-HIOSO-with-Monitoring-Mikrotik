@@ -204,13 +204,13 @@ async function runHsgqAction({ origin, profile, device, devices, index, mac, act
   }
 }
 
-function oltRequest(origin, path, profile, body, referer) {
+function oltRequest(origin, path, profile, body, referer, timeoutMs = 7000) {
   return new Promise((resolve, reject) => {
     const request = http.request(origin + path, {
       method: body ? 'POST' : 'GET',
       auth: profile.username + ':' + profile.password,
       agent: false,
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: body ? {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Content-Length': Buffer.byteLength(body),
@@ -230,6 +230,18 @@ function oltRequest(origin, path, profile, body, referer) {
     request.on('error', reject);
     request.end(body);
   });
+}
+
+/**
+ * Persists running configuration changes to HiOSO flash storage when supported.
+ */
+async function saveHiosoConfig(origin, profile) {
+  try {
+    const res = await oltRequest(origin, '/goform/saveConfiguration?savecfg=', profile, null, '/system_save.asp', 12000);
+    return res.status >= 200 && res.status < 400;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveHiosoProfile(origin, profile) {
@@ -420,6 +432,7 @@ async function restartRequest(req, res, devices, bindHost, port, audit, deleting
     if (deleting) {
       const result = await oltRequest(origin, '/goform/deleteOnu', profile, new URLSearchParams({ onuId: id }).toString(), target.path);
       if (result.status < 400 && !(await findTargets(origin, hiosoProfile, mac, true)).some(entry => entry.id === id)) {
+        await saveHiosoConfig(origin, profile);
         audit.removed?.(device, mac, index);
         return reply(200, 'Registrasi ONU ' + id + ' sudah terhapus dari OLT.');
       }
@@ -603,8 +616,13 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
       confirmed = Boolean(vFields && vFields[1] === id && vFields[2] === cleanName && vFields[3].toUpperCase() === mac);
     }
     if (confirmed) {
+      const saved = await saveHiosoConfig(origin, profile);
       audit.renamed?.(device, mac, index, cleanName);
-      return reply(200, 'Nama ONU ' + id + ' berhasil diubah menjadi "' + cleanName + '".', { name: cleanName });
+      return reply(
+        200,
+        'Nama ONU ' + id + ' berhasil diubah menjadi "' + cleanName + '"' + (saved ? ' dan disimpan permanen ke flash OLT.' : '.'),
+        { name: cleanName, savedToFlash: saved }
+      );
     }
     return reply(502, 'Perubahan nama belum terkonfirmasi di OLT.');
   } catch {

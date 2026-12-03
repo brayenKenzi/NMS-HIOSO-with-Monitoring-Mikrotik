@@ -1604,6 +1604,8 @@ test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates
   const dir = mkdtempSync(join(tmpdir(), 'momo-rename-'));
   let nms;
   const hiosoPosts = [];
+  const hiosoSaveCalls = [];
+  let hiosoSaveStatus = 200;
   const hsgqSets = [];
   let hiosoCurrentName = 'LAMA-HIOSO';
   let hiosoOfflineName = 'OFFLINE-OLD';
@@ -1657,6 +1659,12 @@ onuForm.onuId.value = onuno;
       hiosoCurrentName = p.get('onuName');
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<html><body>Configure Success!</body></html>');
+      return;
+    }
+    if (u.pathname === '/goform/saveConfiguration') {
+      hiosoSaveCalls.push(u.search);
+      res.writeHead(hiosoSaveStatus, { 'Content-Type': 'text/html' });
+      res.end(hiosoSaveStatus === 200 ? '<html><body>Save OK</body></html>' : '<html><body>Not found</body></html>');
       return;
     }
     res.writeHead(404).end();
@@ -1759,7 +1767,10 @@ onuForm.onuId.value = onuno;
       body: JSON.stringify({ host: '127.0.0.1', index: '1.1.1', mac: 'B4:E4:6B:6F:07:E7', name: 'PAK BUDI' }),
     });
     assert.equal(r1.status, 200);
-    assert.equal((await r1.json()).name, 'PAK BUDI');
+    const r1Body = await r1.json();
+    assert.equal(r1Body.name, 'PAK BUDI');
+    assert.equal(r1Body.savedToFlash, true);
+    assert.equal(hiosoSaveCalls.length, 1);
     assert.equal(hiosoDev.rows[0].name, 'PAK BUDI');
     assert.equal(hiosoDev.metaNames.get('1.1.1'), 'PAK BUDI');
     const p1 = new URLSearchParams(hiosoPosts[0]);
@@ -1767,13 +1778,18 @@ onuForm.onuId.value = onuno;
     assert.equal(p1.get('onuName'), 'PAK BUDI');
     assert.equal(p1.get('onuOperation'), 'nonOp');
 
-    // 4. Rename HiOSO Offline ONU (also allowed)
+    // 4. Rename HiOSO Offline ONU (also allowed) when /goform/saveConfiguration returns 404 (2-port HiOSO compatibility)
+    hiosoSaveStatus = 404;
     const r2 = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://127.0.0.1:' + srvPort },
       body: JSON.stringify({ host: '127.0.0.1', index: '1.1.2', mac: 'B4:E4:6B:6F:07:E8', name: 'IBU SITI' }),
     });
     assert.equal(r2.status, 200);
+    const r2Body = await r2.json();
+    assert.equal(r2Body.name, 'IBU SITI');
+    assert.equal(r2Body.savedToFlash, false);
+    assert.equal(hiosoSaveCalls.length, 2);
     assert.equal(hiosoDev.rows[1].name, 'IBU SITI');
     assert.equal(hiosoDev.metaNames.get('1.1.2'), 'IBU SITI');
 
