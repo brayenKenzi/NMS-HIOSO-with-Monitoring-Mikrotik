@@ -310,7 +310,7 @@ async function fetchDeviceById(deviceId, baseUrl) {
   return res.data[0];
 }
 
-async function summonDevice(deviceId, { force = false, baseUrl: overrideUrl } = {}) {
+async function summonDevice(deviceId, { force = false, baseUrl: overrideUrl, skipHostsWildcard = false } = {}) {
   const baseUrl = getBaseUrl(overrideUrl);
   if (!baseUrl || !deviceId) return { live: false, queued: false };
   const key = baseUrl + '/' + deviceId;
@@ -321,6 +321,18 @@ async function summonDevice(deviceId, { force = false, baseUrl: overrideUrl } = 
   summonCooldown.set(key, now);
 
   const encodedId = encodeURIComponent(deviceId);
+  const parameterNames = [
+    'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
+    'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.TotalAssociations',
+  ];
+  if (!skipHostsWildcard) {
+    parameterNames.push(
+      'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.Active',
+      'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.HostName',
+      'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.IPAddress',
+      'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.MACAddress',
+    );
+  }
   let live = false;
   let queued = false;
 
@@ -329,19 +341,21 @@ async function summonDevice(deviceId, { force = false, baseUrl: overrideUrl } = 
       method: 'POST',
       body: {
         name: 'getParameterValues',
-        parameterNames: [
-          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
-          'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.TotalAssociations',
-          'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.Active',
-          'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.HostName',
-          'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.IPAddress',
-          'InternetGatewayDevice.LANDevice.1.Hosts.Host.*.MACAddress',
-        ],
+        parameterNames,
       },
       timeoutMs: 9500,
     });
-    if (r1.status === 200) live = true;
-    else if (r1.status === 202) queued = true;
+    if (r1.status === 200) {
+      live = true;
+    } else if (r1.status === 202) {
+      queued = true;
+      if (r1.data?._id) {
+        await nbiRequest(baseUrl, `/tasks/${encodeURIComponent(r1.data._id)}`, {
+          method: 'DELETE',
+          timeoutMs: 3000,
+        }).catch(() => {});
+      }
+    }
   } catch {}
 
   return { live, queued };
@@ -354,10 +368,19 @@ async function getClientModem({ pppoeUsername, mac, summon = true, force = false
   const matched = await findDevice({ pppoeUsername, mac, baseUrl });
   if (!matched) return { configured: true, found: false };
 
+  const cachedHosts = matched?.InternetGatewayDevice?.LANDevice?.['1']?.Hosts?.Host;
+  const cachedHostCount = cachedHosts && typeof cachedHosts === 'object'
+    ? Object.keys(cachedHosts).filter(k => !k.startsWith('_')).length
+    : 0;
+
   let summonResult = { live: false, queued: false };
   let latestDoc = matched;
   if (summon) {
-    summonResult = await summonDevice(matched._id, { force, baseUrl });
+    summonResult = await summonDevice(matched._id, {
+      force,
+      baseUrl,
+      skipHostsWildcard: cachedHostCount > 24,
+    });
     const refreshed = await fetchDeviceById(matched._id, baseUrl).catch(() => null);
     if (refreshed) latestDoc = refreshed;
   }

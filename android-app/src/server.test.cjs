@@ -2019,3 +2019,92 @@ test('pppoeView Tier 4 matcher resolves cross-byte nearby MAC addresses (<= 16n)
   const mOffline = view.match(rowOfflineNearby, '192.168.0.77');
   assert.equal(mOffline.state, 'unmatched');
 });
+
+test('GenieACS skips Hosts.Host.* wildcard summon on large host tables (>24) and deletes queued 202 summon tasks', async () => {
+  const nbiCalls = [];
+  const hostEntries = {};
+  for (let i = 1; i <= 25; i++) {
+    hostEntries[String(i)] = {
+      Active: { _value: i <= 2 },
+      HostName: { _value: 'Client-' + i },
+      IPAddress: { _value: '192.168.1.' + (10 + i) },
+      MACAddress: { _value: 'AA:BB:CC:00:00:' + String(i).padStart(2, '0') },
+    };
+  }
+
+  const devDoc = {
+    _id: '64E0AB-SIGMA%20ZX%2DF663NV3a-ZICG1B5D4085',
+    _deviceId: { _Manufacturer: 'SIGMA', _ProductClass: 'ZX-F663NV3a', _SerialNumber: 'ZICG1B5D4085' },
+    _lastInform: '2026-12-04T10:00:00.000Z',
+    InternetGatewayDevice: {
+      WANDevice: {
+        1: { WANConnectionDevice: { 1: { WANPPPConnection: { 1: { Username: { _value: 'pelanggan-25hosts' }, MACAddress: { _value: '64:E0:AB:00:00:01' } } } } } },
+      },
+      LANDevice: {
+        1: {
+          WLANConfiguration: {
+            1: {
+              SSID: { _value: 'WIFI-RAMAI' },
+              TotalAssociations: { _value: 2 },
+            },
+          },
+          Hosts: { Host: hostEntries },
+        },
+      },
+    },
+  };
+
+  const mockGenie = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    nbiCalls.push({ method: req.method, path: u.pathname, query: u.search, body });
+
+    if (req.method === 'GET' && u.pathname === '/devices') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([devDoc]));
+      return;
+    }
+    if (req.method === 'POST' && u.pathname.endsWith('/tasks')) {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ _id: 'task-123', ...body }));
+      return;
+    }
+    if (req.method === 'DELETE' && u.pathname === '/tasks/task-123') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => mockGenie.listen(0, '127.0.0.1', r));
+  const genieUrl = 'http://127.0.0.1:' + mockGenie.address().port;
+
+  try {
+    const modem = await genieacs.getClientModem({
+      pppoeUsername: 'pelanggan-25hosts',
+      mac: '64:E0:AB:00:00:01',
+      summon: true,
+      force: true,
+      baseUrl: genieUrl,
+    });
+    assert.equal(modem.found, true);
+    assert.equal(modem.summonResult.queued, true);
+    assert.equal(modem.summonResult.live, false);
+
+    const gpvCall = nbiCalls.find(c => c.method === 'POST' && c.body?.name === 'getParameterValues');
+    assert.ok(gpvCall);
+    assert.deepEqual(gpvCall.body.parameterNames, [
+      'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
+      'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.TotalAssociations',
+    ]);
+
+    const delCall = nbiCalls.find(c => c.method === 'DELETE' && c.path === '/tasks/task-123');
+    assert.ok(delCall);
+  } finally {
+    mockGenie.closeAllConnections?.();
+    mockGenie.close();
+  }
+});
