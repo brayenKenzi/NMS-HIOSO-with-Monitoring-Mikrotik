@@ -1635,7 +1635,7 @@ test('POST /api/onu/rename renames HiOSO (Online/Offline) and HSGQ ONUs, updates
       const isSecond = id === '0/1:2';
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`<script>
-var onuinfo = new Array('${id}', '${isSecond ? hiosoOfflineName : hiosoCurrentName}', '${isSecond ? 'b4:e4:6b:6f:07:e8' : 'b4:e4:6b:6f:07:e7'}', '${isSecond ? 'Down' : 'Up'}');
+var onuinfo = new Array('0/1:0', '${isSecond ? hiosoOfflineName : hiosoCurrentName}', '${isSecond ? 'b4:e4:6b:6f:07:e8' : 'b4:e4:6b:6f:07:e7'}', '${isSecond ? 'Down' : 'Up'}');
 var onuno = '${id}';
 onuForm.onuId.value = onuno;
 </script>

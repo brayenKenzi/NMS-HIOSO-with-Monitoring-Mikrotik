@@ -615,7 +615,15 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
       const vFields = verify.status === 200
         ? /var\s+onuinfo\s*=\s*new Array\(\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'([^'\\]*)'\s*,\s*'(Up|Down)'/.exec(verify.html)
         : null;
-      confirmed = Boolean(vFields && vFields[1] === id && vFields[2] === cleanName && vFields[3].toUpperCase() === mac);
+      const vFormId = verify.status === 200
+        ? /var\s+onuno\s*=\s*'([\d/]+:\d+)'/.exec(verify.html)?.[1]
+        : null;
+      confirmed = Boolean(
+        vFields &&
+        (vFormId === id || vFields[1] === id) &&
+        vFields[2] === cleanName &&
+        vFields[3].toUpperCase() === mac
+      );
     }
     if (confirmed) {
       const saved = await saveHiosoConfig(origin, profile);
