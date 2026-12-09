@@ -52,7 +52,7 @@ function decodeHsgqIndex(index) {
   return portId >= 1 && onuId >= 1 ? { portId, onuId } : null;
 }
 
-function hsgqJsonRequest(origin, path, bodyObj = null, token = null, timeoutMs = 10000) {
+function hsgqJsonRequest(origin, path, bodyObj = null, token = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const body = bodyObj != null ? JSON.stringify(bodyObj) : null;
     const headers = { Connection: 'close' };
@@ -103,6 +103,24 @@ function withHsgqOriginLock(origin, fn) {
   });
 }
 
+/** Marks device busy so SNMP polling pauses, and waits for any active poll to finish before web admin calls. */
+async function waitForDeviceIdle(device, maxWaitMs = 12000) {
+  if (!device || typeof device !== 'object') return () => {};
+  device._adminBusyCount = (device._adminBusyCount || 0) + 1;
+  device.adminBusy = true;
+  const deadline = Date.now() + maxWaitMs;
+  while (device.polling && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    device._adminBusyCount = Math.max(0, (device._adminBusyCount || 1) - 1);
+    if (device._adminBusyCount === 0) device.adminBusy = false;
+  };
+}
+
 async function hsgqLogin(origin, profile) {
   const loginKey = crypto.createHash('md5')
     .update(profile.username + ':' + profile.password)
@@ -119,10 +137,10 @@ async function hsgqLogin(origin, profile) {
     },
   };
   try {
-    return await hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 6000);
+    return await hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 15000);
   } catch {
     await new Promise(resolve => setTimeout(resolve, 1500));
-    return hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 8000);
+    return hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 15000);
   }
 }
 
@@ -132,7 +150,7 @@ async function hsgqLogout(origin, username, token) {
     await hsgqJsonRequest(origin, '/userlogin?form=logout', {
       method: 'set',
       param: { name: username },
-    }, token, 3000);
+    }, token, 2500);
   } catch {}
 }
 
@@ -438,6 +456,7 @@ async function restartRequest(req, res, devices, bindHost, port, audit, deleting
   inFlight.add(key);
   const origin = 'http://' + host + (device?.webPort ? ':' + device.webPort : '');
   const profile = getProfile(device || host);
+  const releaseAdmin = await waitForDeviceIdle(device);
 
   try {
     if (isHsgqDevice(device)) {
@@ -494,6 +513,7 @@ async function restartRequest(req, res, devices, bindHost, port, audit, deleting
     return reply(502, attempted ? 'Hasil tindakan belum terkonfirmasi. Periksa status ONU sebelum mencoba lagi.'
       : 'Gagal memeriksa ONU melalui web admin OLT.');
   } finally {
+    releaseAdmin();
     inFlight.delete(key);
   }
 }
@@ -567,6 +587,7 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
   inFlight.add(key);
   const origin = 'http://' + host + (device?.webPort ? ':' + device.webPort : '');
   const profile = getProfile(device || host);
+  const releaseAdmin = await waitForDeviceIdle(device);
 
   try {
     if (isHsgq) {
@@ -670,6 +691,7 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
   } catch {
     return reply(502, attempted ? 'Hasil perubahan nama belum terkonfirmasi.' : 'Gagal menghubungi web admin OLT.');
   } finally {
+    releaseAdmin();
     inFlight.delete(key);
   }
 }

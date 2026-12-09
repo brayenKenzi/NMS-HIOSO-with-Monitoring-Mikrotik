@@ -289,7 +289,7 @@ function createNmsServer(dataDir, options = {}) {
   }
 
   async function poll(device, opts = {}) {
-    if (device.polling) return;
+    if (device.polling || device.adminBusy) return;
     device.polling = true;
     const signal = { aborted: false };
     device.pollSignal = signal;
