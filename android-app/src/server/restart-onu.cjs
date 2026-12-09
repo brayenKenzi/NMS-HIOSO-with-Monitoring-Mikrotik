@@ -65,7 +65,7 @@ function hsgqJsonRequest(origin, path, bodyObj = null, token = null) {
     const request = http.request(origin + path, {
       method: body != null ? 'POST' : 'GET',
       agent: false,
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(10000),
       headers,
     }, response => {
       response.setEncoding('utf8');
@@ -101,6 +101,19 @@ async function hsgqLogout(origin, username, token) {
   } catch {}
 }
 
+/** Fetches the live ONU list from an HSGQ OLT, falling back to /onu_allow_list when /onutable returns 404. */
+async function fetchHsgqOnuList(origin, portId, token) {
+  const primary = await hsgqJsonRequest(origin, '/onutable', null, token);
+  if (primary.status === 200 && primary.json?.code === 1 && Array.isArray(primary.json.data)) {
+    return primary.json.data;
+  }
+  const fallback = await hsgqJsonRequest(origin, '/onu_allow_list?port_id=' + encodeURIComponent(portId), null, token);
+  if (fallback.status === 200 && fallback.json?.code === 1 && Array.isArray(fallback.json.data)) {
+    return fallback.json.data;
+  }
+  return null;
+}
+
 async function runHsgqAction({ origin, profile, device, devices, index, mac, action, deleting }) {
   const parsed = decodeHsgqIndex(index);
   if (!parsed) return { status: 400, message: 'Indeks ONU HSGQ tidak valid.' };
@@ -125,11 +138,11 @@ async function runHsgqAction({ origin, profile, device, devices, index, mac, act
 
   let attempted = false;
   try {
-    const tbl = await hsgqJsonRequest(origin, '/onutable', null, login.token);
-    if (tbl.status !== 200 || tbl.json?.code !== 1 || !Array.isArray(tbl.json.data)) {
+    const list = await fetchHsgqOnuList(origin, portId, login.token);
+    if (!list) {
       return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
     }
-    const target = tbl.json.data.find(entry =>
+    const target = list.find(entry =>
       String(entry.macaddr || '').toUpperCase() === mac &&
       Number(entry.port_id) === portId &&
       Number(entry.onu_id) === onuId
@@ -549,11 +562,11 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
         return reply(502, 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.');
       }
       try {
-        const tbl = await hsgqJsonRequest(origin, '/onutable', null, login.token);
-        if (tbl.status !== 200 || tbl.json?.code !== 1 || !Array.isArray(tbl.json.data)) {
+        const list = await fetchHsgqOnuList(origin, portId, login.token);
+        if (!list) {
           return reply(502, 'Daftar ONU OLT HSGQ tidak bisa dibaca.');
         }
-        const target = tbl.json.data.find(entry =>
+        const target = list.find(entry =>
           String(entry.macaddr || '').toUpperCase() === mac &&
           Number(entry.port_id) === portId &&
           Number(entry.onu_id) === onuId
