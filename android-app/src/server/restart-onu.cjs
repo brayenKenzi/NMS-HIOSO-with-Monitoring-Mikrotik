@@ -52,10 +52,10 @@ function decodeHsgqIndex(index) {
   return portId >= 1 && onuId >= 1 ? { portId, onuId } : null;
 }
 
-function hsgqJsonRequest(origin, path, bodyObj = null, token = null) {
+function hsgqJsonRequest(origin, path, bodyObj = null, token = null, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     const body = bodyObj != null ? JSON.stringify(bodyObj) : null;
-    const headers = {};
+    const headers = { Connection: 'close' };
     if (body != null) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(body);
@@ -65,7 +65,7 @@ function hsgqJsonRequest(origin, path, bodyObj = null, token = null) {
     const request = http.request(origin + path, {
       method: body != null ? 'POST' : 'GET',
       agent: false,
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeoutMs),
       headers,
     }, response => {
       response.setEncoding('utf8');
@@ -91,21 +91,61 @@ function hsgqJsonRequest(origin, path, bodyObj = null, token = null) {
   });
 }
 
+const hsgqUseAllowList = new Set();
+const hsgqOriginTail = new Map();
+
+function withHsgqOriginLock(origin, fn) {
+  const prev = hsgqOriginTail.get(origin) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  hsgqOriginTail.set(origin, next);
+  return next.finally(() => {
+    if (hsgqOriginTail.get(origin) === next) hsgqOriginTail.delete(origin);
+  });
+}
+
+async function hsgqLogin(origin, profile) {
+  const loginKey = crypto.createHash('md5')
+    .update(profile.username + ':' + profile.password)
+    .digest('hex');
+  const loginValue = Buffer.from(profile.password, 'utf8').toString('base64');
+  const payload = {
+    method: 'set',
+    param: {
+      name: profile.username,
+      key: loginKey,
+      value: loginValue,
+      captcha_v: '',
+      captcha_f: '',
+    },
+  };
+  try {
+    return await hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 6000);
+  } catch {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    return hsgqJsonRequest(origin, '/userlogin?form=login', payload, null, 8000);
+  }
+}
+
 async function hsgqLogout(origin, username, token) {
   if (!token) return;
   try {
     await hsgqJsonRequest(origin, '/userlogin?form=logout', {
       method: 'set',
       param: { name: username },
-    }, token);
+    }, token, 3000);
   } catch {}
 }
 
 /** Fetches the live ONU list from an HSGQ OLT, falling back to /onu_allow_list when /onutable returns 404. */
 async function fetchHsgqOnuList(origin, portId, token) {
-  const primary = await hsgqJsonRequest(origin, '/onutable', null, token);
-  if (primary.status === 200 && primary.json?.code === 1 && Array.isArray(primary.json.data)) {
-    return primary.json.data;
+  if (!hsgqUseAllowList.has(origin)) {
+    const primary = await hsgqJsonRequest(origin, '/onutable', null, token);
+    if (primary.status === 200 && primary.json?.code === 1 && Array.isArray(primary.json.data)) {
+      return primary.json.data;
+    }
+    if (primary.status === 404) {
+      hsgqUseAllowList.add(origin);
+    }
   }
   const fallback = await hsgqJsonRequest(origin, '/onu_allow_list?port_id=' + encodeURIComponent(portId), null, token);
   if (fallback.status === 200 && fallback.json?.code === 1 && Array.isArray(fallback.json.data)) {
@@ -118,103 +158,92 @@ async function runHsgqAction({ origin, profile, device, devices, index, mac, act
   const parsed = decodeHsgqIndex(index);
   if (!parsed) return { status: 400, message: 'Indeks ONU HSGQ tidak valid.' };
   const { portId, onuId } = parsed;
-  const loginKey = crypto.createHash('md5')
-    .update(profile.username + ':' + profile.password)
-    .digest('hex');
-  const loginValue = Buffer.from(profile.password, 'utf8').toString('base64');
-  const login = await hsgqJsonRequest(origin, '/userlogin?form=login', {
-    method: 'set',
-    param: {
-      name: profile.username,
-      key: loginKey,
-      value: loginValue,
-      captcha_v: '',
-      captcha_f: '',
-    },
-  });
-  if (login.status !== 200 || !(login.json?.code === 1 || login.json?.code === 2) || !login.token) {
-    return { status: 502, message: 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.' };
-  }
+  return withHsgqOriginLock(origin, async () => {
+    const login = await hsgqLogin(origin, profile);
+    if (login.status !== 200 || !(login.json?.code === 1 || login.json?.code === 2) || !login.token) {
+      return { status: 502, message: 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.' };
+    }
 
-  let attempted = false;
-  try {
-    const list = await fetchHsgqOnuList(origin, portId, login.token);
-    if (!list) {
-      return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
-    }
-    const target = list.find(entry =>
-      String(entry.macaddr || '').toUpperCase() === mac &&
-      Number(entry.port_id) === portId &&
-      Number(entry.onu_id) === onuId
-    );
-    if (!target) {
-      return { status: 409, message: 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.' };
-    }
-    const isOnline = String(target.status || '').toLowerCase() === 'online';
-    if (!deleting && !isOnline) {
-      return { status: 409, message: 'ONU harus berstatus Online pada OLT HSGQ untuk direstart.' };
-    }
-    if (deleting && isOnline) {
-      return { status: 409, message: 'ONU harus berstatus Offline pada OLT HSGQ untuk dihapus.' };
-    }
-    const label = 'PON ' + portId + ':' + onuId;
-    if (action === 'verify') {
-      return { status: 200, message: 'MAC dan status terverifikasi di ONU ' + label + '.' };
-    }
-    if (!devices.includes(device)) {
-      return { status: 409, message: 'OLT sudah dihapus dari daftar pemantauan.' };
-    }
-    attempted = true;
-    if (deleting) {
-      const delRes = await hsgqJsonRequest(origin, '/onu_allow_list?form=onucfg', {
-        method: 'delete',
+    let attempted = false;
+    try {
+      const list = await fetchHsgqOnuList(origin, portId, login.token);
+      if (!list) {
+        return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
+      }
+      const target = list.find(entry =>
+        String(entry.macaddr || '').toUpperCase() === mac &&
+        Number(entry.port_id) === portId &&
+        Number(entry.onu_id) === onuId
+      );
+      if (!target) {
+        return { status: 409, message: 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.' };
+      }
+      const isOnline = String(target.status || '').toLowerCase() === 'online';
+      if (!deleting && !isOnline) {
+        return { status: 409, message: 'ONU harus berstatus Online pada OLT HSGQ untuk direstart.' };
+      }
+      if (deleting && isOnline) {
+        return { status: 409, message: 'ONU harus berstatus Offline pada OLT HSGQ untuk dihapus.' };
+      }
+      const label = 'PON ' + portId + ':' + onuId;
+      if (action === 'verify') {
+        return { status: 200, message: 'MAC dan status terverifikasi di ONU ' + label + '.' };
+      }
+      if (!devices.includes(device)) {
+        return { status: 409, message: 'OLT sudah dihapus dari daftar pemantauan.' };
+      }
+      attempted = true;
+      if (deleting) {
+        const delRes = await hsgqJsonRequest(origin, '/onu_allow_list?form=onucfg', {
+          method: 'delete',
+          param: {
+            port_id: portId,
+            onu_id: onuId,
+            macaddr: target.macaddr || mac.toLowerCase(),
+          },
+        }, login.token);
+        if (delRes.status === 200 && delRes.json?.code === 1) {
+          return {
+            status: 200,
+            message: 'Registrasi ONU ' + label + ' sudah terhapus dari OLT HSGQ.',
+            attempted,
+            removed: true,
+          };
+        }
+        return {
+          status: 502,
+          message: 'Penghapusan ONU HSGQ belum terkonfirmasi. Periksa daftar ONU sebelum mencoba lagi.',
+          attempted,
+        };
+      }
+      const rebootRes = await hsgqJsonRequest(origin, '/onumgmt?form=config', {
+        method: 'set',
         param: {
           port_id: portId,
           onu_id: onuId,
-          macaddr: target.macaddr || mac.toLowerCase(),
+          flags: 1,
+          fec_mode: 1,
         },
       }, login.token);
-      if (delRes.status === 200 && delRes.json?.code === 1) {
+      if (rebootRes.status === 200 && rebootRes.json?.code === 1) {
         return {
           status: 200,
-          message: 'Registrasi ONU ' + label + ' sudah terhapus dari OLT HSGQ.',
+          message: 'OLT HSGQ menerima perintah reboot untuk ' + label + '. Pantau status ONU hingga kembali online.',
           attempted,
-          removed: true,
         };
       }
       return {
         status: 502,
-        message: 'Penghapusan ONU HSGQ belum terkonfirmasi. Periksa daftar ONU sebelum mencoba lagi.',
+        message: 'Hasil reboot HSGQ belum terkonfirmasi. Periksa status ONU sebelum mencoba lagi.',
         attempted,
       };
+    } catch (err) {
+      err.hsgqAttempted = attempted;
+      throw err;
+    } finally {
+      await hsgqLogout(origin, profile.username, login.token);
     }
-    const rebootRes = await hsgqJsonRequest(origin, '/onumgmt?form=config', {
-      method: 'set',
-      param: {
-        port_id: portId,
-        onu_id: onuId,
-        flags: 1,
-        fec_mode: 1,
-      },
-    }, login.token);
-    if (rebootRes.status === 200 && rebootRes.json?.code === 1) {
-      return {
-        status: 200,
-        message: 'OLT HSGQ menerima perintah reboot untuk ' + label + '. Pantau status ONU hingga kembali online.',
-        attempted,
-      };
-    }
-    return {
-      status: 502,
-      message: 'Hasil reboot HSGQ belum terkonfirmasi. Periksa status ONU sebelum mencoba lagi.',
-      attempted,
-    };
-  } catch (err) {
-    err.hsgqAttempted = attempted;
-    throw err;
-  } finally {
-    await hsgqLogout(origin, profile.username, login.token);
-  }
+  });
 }
 
 function oltRequest(origin, path, profile, body, referer, timeoutMs = 7000) {
@@ -544,60 +573,50 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
       const parsed = decodeHsgqIndex(index);
       if (!parsed) return reply(400, 'Indeks ONU HSGQ tidak valid.');
       const { portId, onuId } = parsed;
-      const loginKey = crypto.createHash('md5')
-        .update(profile.username + ':' + profile.password)
-        .digest('hex');
-      const loginValue = Buffer.from(profile.password, 'utf8').toString('base64');
-      const login = await hsgqJsonRequest(origin, '/userlogin?form=login', {
-        method: 'set',
-        param: {
-          name: profile.username,
-          key: loginKey,
-          value: loginValue,
-          captcha_v: '',
-          captcha_f: '',
-        },
+      const outcome = await withHsgqOriginLock(origin, async () => {
+        const login = await hsgqLogin(origin, profile);
+        if (login.status !== 200 || !(login.json?.code === 1 || login.json?.code === 2) || !login.token) {
+          return { status: 502, message: 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.' };
+        }
+        try {
+          const list = await fetchHsgqOnuList(origin, portId, login.token);
+          if (!list) {
+            return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
+          }
+          const target = list.find(entry =>
+            String(entry.macaddr || '').toUpperCase() === mac &&
+            Number(entry.port_id) === portId &&
+            Number(entry.onu_id) === onuId
+          );
+          if (!target) {
+            return { status: 409, message: 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.' };
+          }
+          if (!devices.includes(device)) {
+            return { status: 409, message: 'OLT sudah dihapus dari daftar pemantauan.' };
+          }
+          attempted = true;
+          const renameRes = await hsgqJsonRequest(origin, '/onumgmt?form=config', {
+            method: 'set',
+            param: {
+              port_id: portId,
+              onu_id: onuId,
+              flags: 8,
+              fec_mode: 1,
+              onu_name: cleanName,
+              onu_desc: target.onu_desc || '',
+            },
+          }, login.token);
+          if (renameRes.status === 200 && renameRes.json?.code === 1) {
+            audit.renamed?.(device, mac, index, cleanName);
+            const label = 'PON ' + portId + ':' + onuId;
+            return { status: 200, message: 'Nama ONU ' + label + ' berhasil diubah menjadi "' + cleanName + '".', extra: { name: cleanName } };
+          }
+          return { status: 502, message: 'Perubahan nama ONU HSGQ belum terkonfirmasi.' };
+        } finally {
+          await hsgqLogout(origin, profile.username, login.token);
+        }
       });
-      if (login.status !== 200 || !(login.json?.code === 1 || login.json?.code === 2) || !login.token) {
-        return reply(502, 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.');
-      }
-      try {
-        const list = await fetchHsgqOnuList(origin, portId, login.token);
-        if (!list) {
-          return reply(502, 'Daftar ONU OLT HSGQ tidak bisa dibaca.');
-        }
-        const target = list.find(entry =>
-          String(entry.macaddr || '').toUpperCase() === mac &&
-          Number(entry.port_id) === portId &&
-          Number(entry.onu_id) === onuId
-        );
-        if (!target) {
-          return reply(409, 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.');
-        }
-        if (!devices.includes(device)) {
-          return reply(409, 'OLT sudah dihapus dari daftar pemantauan.');
-        }
-        attempted = true;
-        const renameRes = await hsgqJsonRequest(origin, '/onumgmt?form=config', {
-          method: 'set',
-          param: {
-            port_id: portId,
-            onu_id: onuId,
-            flags: 8,
-            fec_mode: 1,
-            onu_name: cleanName,
-            onu_desc: target.onu_desc || '',
-          },
-        }, login.token);
-        if (renameRes.status === 200 && renameRes.json?.code === 1) {
-          audit.renamed?.(device, mac, index, cleanName);
-          const label = 'PON ' + portId + ':' + onuId;
-          return reply(200, 'Nama ONU ' + label + ' berhasil diubah menjadi "' + cleanName + '".', { name: cleanName });
-        }
-        return reply(502, 'Perubahan nama ONU HSGQ belum terkonfirmasi.');
-      } finally {
-        await hsgqLogout(origin, profile.username, login.token);
-      }
+      return reply(outcome.status, outcome.message, outcome.extra);
     }
 
     const hiosoProfile = await resolveHiosoProfile(origin, profile);
