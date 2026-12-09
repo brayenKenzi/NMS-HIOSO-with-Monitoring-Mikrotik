@@ -92,6 +92,7 @@ function hsgqJsonRequest(origin, path, bodyObj = null, token = null, timeoutMs =
 }
 
 const hsgqUseAllowList = new Set();
+const hsgqSkipBaseInfo = new Set();
 const hsgqOriginTail = new Map();
 
 function withHsgqOriginLock(origin, fn) {
@@ -172,6 +173,37 @@ async function fetchHsgqOnuList(origin, portId, token) {
   return null;
 }
 
+/** Looks up a single HSGQ ONU directly via /onumgmt?form=base-info before falling back to full list endpoints. */
+async function fetchHsgqTarget(origin, portId, onuId, mac, token) {
+  if (!hsgqSkipBaseInfo.has(origin)) {
+    const base = await hsgqJsonRequest(
+      origin,
+      '/onumgmt?form=base-info&port_id=' + encodeURIComponent(portId) + '&onu_id=' + encodeURIComponent(onuId),
+      null,
+      token
+    );
+    if (base.status === 200 && base.json?.code === 1 && base.json.data &&
+        typeof base.json.data === 'object' && !Array.isArray(base.json.data)) {
+      const matches =
+        String(base.json.data.macaddr || '').toUpperCase() === mac &&
+        Number(base.json.data.port_id ?? portId) === portId &&
+        Number(base.json.data.onu_id ?? onuId) === onuId;
+      return { ok: true, target: matches ? base.json.data : null };
+    }
+    if (base.status === 404) {
+      hsgqSkipBaseInfo.add(origin);
+    }
+  }
+  const list = await fetchHsgqOnuList(origin, portId, token);
+  if (!list) return { ok: false, target: null };
+  const found = list.find(entry =>
+    String(entry.macaddr || '').toUpperCase() === mac &&
+    Number(entry.port_id) === portId &&
+    Number(entry.onu_id) === onuId
+  );
+  return { ok: true, target: found || null };
+}
+
 async function runHsgqAction({ origin, profile, device, devices, index, mac, action, deleting }) {
   const parsed = decodeHsgqIndex(index);
   if (!parsed) return { status: 400, message: 'Indeks ONU HSGQ tidak valid.' };
@@ -184,15 +216,11 @@ async function runHsgqAction({ origin, profile, device, devices, index, mac, act
 
     let attempted = false;
     try {
-      const list = await fetchHsgqOnuList(origin, portId, login.token);
-      if (!list) {
+      const lookup = await fetchHsgqTarget(origin, portId, onuId, mac, login.token);
+      if (!lookup.ok) {
         return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
       }
-      const target = list.find(entry =>
-        String(entry.macaddr || '').toUpperCase() === mac &&
-        Number(entry.port_id) === portId &&
-        Number(entry.onu_id) === onuId
-      );
+      const target = lookup.target;
       if (!target) {
         return { status: 409, message: 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.' };
       }
@@ -600,15 +628,11 @@ async function renameRequest(req, res, devices, bindHost, port, audit) {
           return { status: 502, message: 'Login web admin OLT HSGQ gagal. Periksa user/password admin OLT.' };
         }
         try {
-          const list = await fetchHsgqOnuList(origin, portId, login.token);
-          if (!list) {
+          const lookup = await fetchHsgqTarget(origin, portId, onuId, mac, login.token);
+          if (!lookup.ok) {
             return { status: 502, message: 'Daftar ONU OLT HSGQ tidak bisa dibaca.' };
           }
-          const target = list.find(entry =>
-            String(entry.macaddr || '').toUpperCase() === mac &&
-            Number(entry.port_id) === portId &&
-            Number(entry.onu_id) === onuId
-          );
+          const target = lookup.target;
           if (!target) {
             return { status: 409, message: 'MAC dan Port/ONU tidak cocok dengan data live OLT HSGQ.' };
           }

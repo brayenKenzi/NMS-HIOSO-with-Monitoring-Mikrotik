@@ -2220,3 +2220,101 @@ test('HSGQ rename and delete fall back to /onu_allow_list?port_id when /onutable
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('HSGQ rename uses fast /onumgmt?form=base-info lookup without calling /onu_allow_list', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'momo-hsgq-baseinfo-'));
+  let nms;
+  let allowListCalled = false;
+  const hsgqSets = [];
+  const expectedKey = crypto.createHash('md5').update('root:admin').digest('hex');
+  const validToken = 'tok-base-1';
+
+  const hsgqServer = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    if (req.url === '/userlogin?form=login') {
+      if (body?.param?.name === 'root' && body?.param?.key === expectedKey) {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'x-token': validToken });
+        res.end(JSON.stringify({ code: 1, message: 'success' }));
+        return;
+      }
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.headers['x-token'] !== validToken) {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.url === '/onumgmt?form=base-info&port_id=1&onu_id=34') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        code: 1,
+        message: 'success',
+        data: { port_id: 1, onu_id: 34, onu_name: 'SYAHDU', macaddr: 'e0:c5:8f:a1:91:70', status: 'Online' },
+      }));
+      return;
+    }
+    if (req.url.startsWith('/onu_allow_list')) {
+      allowListCalled = true;
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.url === '/onutable') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.url === '/onumgmt?form=config') {
+      hsgqSets.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, message: 'success' }));
+      return;
+    }
+    if (req.url === '/userlogin?form=logout') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1 }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => hsgqServer.listen(0, '127.0.0.1', r));
+
+  try {
+    nms = createNmsServer(dir, {
+      port: 0,
+      seedOlts: [
+        { name: 'LOLAN', host: '127.0.0.1', webPort: hsgqServer.address().port, vendor: 'hsgq', adminUser: 'root', adminPassword: 'admin', community: 'public', port: 161 },
+      ],
+    });
+    const dev = nms.devices[0];
+    dev.updated = new Date().toISOString();
+    dev.rows = [
+      { index: '16777506', name: 'SYAHDU', mac: 'E0:C5:8F:A1:91:70', status: 'Online', rx: -18.5 },
+    ];
+    const srvPort = await nms.start();
+
+    const setupRes = await fetch('http://127.0.0.1:' + srvPort + '/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    const cookie = (setupRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const renameRes = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://127.0.0.1:' + srvPort },
+      body: JSON.stringify({ host: '127.0.0.1', index: '16777506', mac: 'E0:C5:8F:A1:91:70', name: 'EZHA' }),
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(allowListCalled, false);
+    assert.equal(hsgqSets.length, 1);
+    assert.equal(hsgqSets[0].param.onu_name, 'EZHA');
+  } finally {
+    try { nms?.stop(); } catch {}
+    await new Promise(r => setTimeout(r, 100));
+    hsgqServer.closeAllConnections?.();
+    hsgqServer.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
