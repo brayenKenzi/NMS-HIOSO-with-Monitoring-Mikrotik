@@ -1,25 +1,15 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 
-const defaultProfiles = new Map([
-  ['192.168.0.97', { list: 'onuConfigOnuList.asp', pons: ['0/1/1', '0/1/2'], indexedPons: true }],
-  ['192.168.0.98', { list: 'onuConfigOnuList.asp', pons: ['0/1/1', '0/1/2'], indexedPons: true }],
-  ['192.168.0.99', { list: 'onuOverview.asp', pons: ['0/1', '0/2', '0/3', '0/4'] }],
-]);
-
 function getProfile(device) {
   const host = typeof device === 'string' ? device : device?.host;
-  let profile = defaultProfiles.get(host);
-  if (!profile) {
-    // Default fallback for HiOSO 2-port or 4-port EPON (auto-detects 0/1/x vs 0/x)
-    profile = { list: 'onuOverview.asp', pons: ['0/1', '0/2', '0/3', '0/4'], autoDetect: true };
-  }
-  const cloned = { ...profile };
+  // Auto-detect HiOSO PON format (2-segment 0/x on onuOverview vs 3-segment 0/1/x on onuConfigOnuList) for all hosts
+  const cloned = { list: 'onuOverview.asp', pons: ['0/1', '0/2', '0/3', '0/4'], autoDetect: true };
   if (device && typeof device === 'object') {
     if (device.adminUser) cloned.username = device.adminUser;
     if (device.adminPassword) cloned.password = device.adminPassword;
   }
-  if (!cloned.username || !cloned.password) {
+  if ((!cloned.username || !cloned.password) && host) {
     const prefix = 'OLT_0' + host.split('.').at(-1) + '_ADMIN_';
     cloned.username = cloned.username || process.env[prefix + 'USER'];
     cloned.password = cloned.password || process.env[prefix + 'PASSWORD'];
@@ -728,4 +718,6 @@ module.exports = {
   isSameOriginAllowed,
   isHsgqDevice,
   decodeHsgqIndex,
+  getProfile,
+  resolveHiosoProfile,
 };

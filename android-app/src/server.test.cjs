@@ -11,7 +11,7 @@ const { openStore } = require('./server/store.cjs');
 const { createNmsServer, parseHiosoWebOverflow, fetchHiosoWebOverflow } = require('./server/server.cjs');
 const { pppoeView } = require('./server/pppoe.cjs');
 const { encodeWord, encodeSentence, runRosApiCommands, probeRosApi, closeAllRosApiSessions } = require('./server/ros-api.cjs');
-const { canRestart, restartRequest, renameRequest, sanitizeOnuName, isHsgqDevice, decodeHsgqIndex } = require('./server/restart-onu.cjs');
+const { canRestart, restartRequest, renameRequest, sanitizeOnuName, isHsgqDevice, decodeHsgqIndex, getProfile, resolveHiosoProfile } = require('./server/restart-onu.cjs');
 const genieacs = require('./server/genieacs.cjs');
 
 test('store initializes, handles admin setup, session, pin, and settings', async () => {
@@ -2316,5 +2316,117 @@ test('HSGQ rename uses fast /onumgmt?form=base-info lookup without calling /onu_
     hsgqServer.closeAllConnections?.();
     hsgqServer.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('HiOSO OLT .97/.98/.99 enable autoDetect and resolve 3-segment PON 0/1/x on replaced OLT for rename', async () => {
+  assert.equal(getProfile('192.168.0.99').autoDetect, true);
+  assert.equal(getProfile('192.168.0.98').autoDetect, true);
+  assert.equal(getProfile('192.168.0.97').autoDetect, true);
+
+  let currentName = 'FALDI';
+  const posted = [];
+  const authHeader = 'Basic ' + Buffer.from('admin:admin').toString('base64');
+
+  const mockHioso = http.createServer(async (req, res) => {
+    if (req.headers.authorization !== authHeader) {
+      res.writeHead(401).end();
+      return;
+    }
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/onuOverview.asp' && u.searchParams.get('oltponno') === '0/1') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>var ponOnuTable = new Array(\n  '0/1/1:3', '${currentName}', '64:e0:ab:5d:40:8d', 'Up'\n);</script>`);
+      return;
+    }
+    if (u.pathname === '/onuConfigOnuList.asp') {
+      const pon = u.searchParams.get('oltponno');
+      const rows = pon === '0/1/1'
+        ? `  '0/1/1:3', '${currentName}', '64:e0:ab:5d:40:8d', 'Up'\n`
+        : '';
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>var ponOnuTable = new Array(\n${rows});</script>`);
+      return;
+    }
+    if (u.pathname === '/onuConfig.asp') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>
+var onuinfo = new Array('0/1/1:0', '${currentName}', '64:e0:ab:5d:40:8d', 'Up');
+var onuno = '0/1/1:3';
+onuForm.onuId.value = onuno;
+</script>
+<form action="/goform/setOnu" method="post">
+<input name="onuName" value="${currentName}">
+</form>`);
+      return;
+    }
+    if (u.pathname === '/goform/setOnu' && req.method === 'POST') {
+      let body = '';
+      for await (const c of req) body += c;
+      const params = new URLSearchParams(body);
+      posted.push(Object.fromEntries(params));
+      currentName = params.get('onuName');
+      res.writeHead(302, { Location: '/onuConfig.asp?onuno=0/1/1:3&oltponno=0/1/1' }).end();
+      return;
+    }
+    if (u.pathname === '/system_save.asp') {
+      res.writeHead(200).end('ok');
+      return;
+    }
+    if (u.pathname === '/goform/saveConfiguration') {
+      res.writeHead(200).end('ok');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => mockHioso.listen(0, '127.0.0.1', r));
+  const mockPort = mockHioso.address().port;
+
+  const device = {
+    name: 'OLT 99 BARU',
+    host: '127.0.0.1',
+    webPort: mockPort,
+    vendor: 'hioso',
+    adminUser: 'admin',
+    adminPassword: 'admin',
+    updated: new Date().toISOString(),
+    rows: [{ index: '1.1.3', name: 'FALDI', mac: '64:E0:AB:5D:40:8D', status: 'Online', rx: -19.5 }],
+  };
+
+  const proxyServer = http.createServer(async (req, res) => {
+    await renameRequest(req, res, [device], '127.0.0.1', proxyServer.address().port, {
+      begin: () => 1,
+      finish: () => {},
+      renamed: () => {},
+    });
+  });
+  await new Promise(r => proxyServer.listen(0, '127.0.0.1', r));
+  const srvPort = proxyServer.address().port;
+
+  try {
+    const resolved = await resolveHiosoProfile('http://127.0.0.1:' + mockPort, getProfile({ host: '192.168.0.99', adminUser: 'admin', adminPassword: 'admin' }));
+    assert.equal(resolved.list, 'onuConfigOnuList.asp');
+    assert.equal(resolved.indexedPons, true);
+    assert.deepEqual(resolved.pons, ['0/1/1', '0/1/2', '0/1/3', '0/1/4']);
+
+    const res = await fetch('http://127.0.0.1:' + srvPort + '/api/onu/rename', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: '127.0.0.1:' + srvPort,
+        Origin: 'http://127.0.0.1:' + srvPort,
+      },
+      body: JSON.stringify({ host: '127.0.0.1', index: '1.1.3', mac: '64:E0:AB:5D:40:8D', name: 'FALDI BARU' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].onuId, '0/1/1:3');
+    assert.equal(posted[0].onuName, 'FALDI BARU');
+  } finally {
+    proxyServer.closeAllConnections?.();
+    proxyServer.close();
+    mockHioso.closeAllConnections?.();
+    mockHioso.close();
   }
 });
